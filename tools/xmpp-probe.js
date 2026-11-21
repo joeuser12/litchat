@@ -29,12 +29,12 @@ const readline = require('readline');
 
 // ── Config ───────────────────────────────────────────────────────────────────
 
-// BOSH URL confirmed from network inspection of the Electron app.
-// NOTE: the CDN at literotica.com does TLS/JA3 fingerprinting and only routes to
-// ejabberd for real browser connections. Direct Node.js BOSH connections get 301 to
-// www.literotica.com. This script is useful for auth testing; BOSH itself requires
-// a browser context (use Electron renderer injection instead for actual XMPP work).
-const BOSH_URL   = 'https://literotica.com/netchat/http-bind/';
+// BOSH URL from the site's chat bundle (chat-*.modern.js, `bosh_path`), 2026-11-19.
+// The old /netchat/ path answers with a 301 to a 404 page on www.literotica.com, which
+// earlier looked like the server turning away non-browser clients. Plain curl gets a
+// real session on /newchat/ as long as `to` is XMPP_HOST: with to='literotica.com' the
+// server answers "BOSH module not started" even when it is up.
+const BOSH_URL   = 'https://literotica.com/newchat/http-bind/';
 const XMPP_HOST  = 'newchat.literotica.com';
 const CONF_HOST  = 'conference.newchat.literotica.com';
 const LOGIN_PAGE = 'https://www.literotica.com/authenticate/login';
