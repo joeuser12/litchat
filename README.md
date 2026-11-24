@@ -13,7 +13,7 @@ Built with [Electron](https://www.electronjs.org/) around the site's existing Ca
 - Multiple built-in themes: Dark, Dark Warm, Dark Teal, Nord, Dracula, Gruvbox, Catppuccin Mocha, Tokyo Night, Rosé Pine, Solarized Dark, Solarized Light, and Light
 - Chat log viewer opens to recent DMs; search conversation history by username
 - **DM history that carries over between sessions**: the standard CandyChat interface opens every private chat blank, so yesterday's conversation is gone once you close the window. Lit Chat fills each DM with your last 100 messages with that person from your local chat log, in a collapsible, timestamped section above the live chat (shared photos included), so you can pick up where you left off. History is read from the chat logs stored locally for each profile
-- **Ignore that actually works everywhere**:  the site's own Ignore only applies in the one room where you clicked it (and not to private messages sent via another room), so it seems to work only some of the time. In Lit Chat the same **Ignore** / **Unignore** entries in the user popup menu ignore that person in every room and in private messages, with no notifications or away replies triggered by them, and it sticks across sessions. Anyone you had already ignored is carried over automatically; manage the list under ☰ → Notifications → Ignored Users
+- **Ignore that actually works everywhere**: the site's own Ignore only applies in the one room where you clicked it (and not to private messages sent via another room), so it seems to work only some of the time. In Lit Chat the same **Ignore** / **Unignore** entries in the user popup menu ignore that person in every room and in private messages, with no notifications or away replies triggered by them, and it sticks across sessions. Anyone you had already ignored is carried over automatically; manage the list under ☰ → Notifications → Ignored Users
 - Per-user notes
 - Room manager: browse, favourite, and auto-join rooms on startup
 - User profile pages open in an in-app window
@@ -34,7 +34,7 @@ Modern browsers actively work against that heartbeat:
 - **Desktop background-tab throttling.** When the chat tab isn't the one you're looking at, the browser throttles its timers and network activity to save power. Leave chat in a background tab (or another window) for a while and the BOSH heartbeat slows enough that the server times you out — so you come back to a dead, disconnected chat.
 - **Mobile is much worse.** Phone browsers, **Safari/WebKit on iOS especially**, aggressively suspend tabs to save battery the moment you switch apps or lock the screen. A suspended tab can't poll at all, so the BOSH connection drops almost immediately in the background. Even in the foreground, mobile power management causes frequent reconnects, which is why chat on a phone browser feels flaky and keeps logging you out.
 
-These are deliberate browser power-saving features, not bugs in Literotica but they make a long-lived chat connection hard to maintain from an ordinary tab.
+These are deliberate browser power-saving features, not bugs in Literotica, but they make a long-lived chat connection hard to maintain from an ordinary tab.
 
 ## How this app helps
 
