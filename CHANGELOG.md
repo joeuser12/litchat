@@ -6,6 +6,13 @@ so keep the heading format `## [x.y.z] - YYYY-MM-DD`.
 
 Versions before 0.9.0 are not listed here; see the [tags](https://github.com/joeuser12/litchat/tags).
 
+## [0.9.34] - 2026-12-02
+
+### Added
+- **Watched users stand out in the user list.** Anyone on your watch list now has a gold-tinted row,
+  a gold bar on the left and their name in bold gold in every room's user list. Light themes use a
+  darker amber. Watching or unwatching someone updates the list straight away.
+
 ## [0.9.33] - 2026-10-11
 
 ### Fixed

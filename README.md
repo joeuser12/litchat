@@ -9,7 +9,7 @@ Built with [Electron](https://www.electronjs.org/) around the site's existing Ca
 - Persistent login session: no need to log in on every launch
 - BOSH keepalive runs unthrottled which means you shouldn't get booted
 - Desktop notifications for incoming DMs
-- Presence notifications for watched users
+- Presence notifications for watched users, who are also highlighted in the room user list
 - Multiple built-in themes: Dark, Dark Warm, Dark Teal, Nord, Dracula, Gruvbox, Catppuccin Mocha, Tokyo Night, Rosé Pine, Solarized Dark, Solarized Light, and Light
 - Chat log viewer opens to recent DMs; search conversation history by username
 - **DM history that carries over between sessions**: the standard CandyChat interface opens every private chat blank, so yesterday's conversation is gone once you close the window. Lit Chat fills each DM with your last 100 messages with that person from your local chat log, in a collapsible, timestamped section above the live chat (shared photos included), so you can pick up where you left off. History is read from the chat logs stored locally for each profile

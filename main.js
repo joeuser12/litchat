@@ -1149,6 +1149,7 @@ function createWindow() {
         // Suppress presence notifications briefly while the initial roster flood passes
         setTimeout(() => { if (gen === pageLoadGen) presenceNotifyReady = true; }, 5000);
         injectIgnore();
+        pushWatchListToPage();
         injectCaps();
         injectNavButtons();
         setupPerRoomStatus();
@@ -2263,6 +2264,18 @@ const NAME_WIDTHS = [
   { px: 260, label: 'Widest' },
 ];
 const DEFAULT_NAME_WIDTH = 150;
+
+// Watched users in the room roster: tinted row, accent bar and bold name in the
+// accent colour. The bar is an inset shadow, not a border, so the row keeps its
+// width and the icons on the right don't wrap.
+function watchedRosterCSS() {
+  const [fg, bar, bg] = isLightTheme()
+    ? ['#8a5200', '#d08a00', 'rgba(208,138,0,0.13)']
+    : ['#ffc547', '#ffc547', 'rgba(255,197,71,0.11)'];
+  return `#candy .roster-pane .user.lit-watched{background-color:${bg}!important;box-shadow:inset 3px 0 0 ${bar}}` +
+         `#candy .roster-pane .user.lit-watched:hover{background-color:${bg.replace(/[\d.]+\)$/, '0.24)')}!important}` +
+         `#candy .roster-pane .user.lit-watched .label{color:${fg}!important;font-weight:600}`;
+}
 
 function nameColCSS(px) {
   const pad = px + 20;
@@ -4212,6 +4225,7 @@ function applyPageCss() {
       if (fs.existsSync(themePath))
         cssKeys.push(await win.webContents.insertCSS(fs.readFileSync(themePath, 'utf8')));
     }
+    cssKeys.push(await win.webContents.insertCSS(watchedRosterCSS()));
     // Then layer the user's personal overrides on top — with every theme; plain
     // Light (which has no theme file) used to skip them.
     if (fs.existsSync(USER_CSS))
@@ -4536,6 +4550,7 @@ function watchUser(name) {
   watchList.add(u);
   saveWatchList(watchList);
   createAppMenu();
+  pushWatchListToPage();
   return true;
 }
 
@@ -4545,6 +4560,7 @@ function unwatchUser(name) {
   saveWatchList(watchList);
   onlineWatched.delete(u);
   createAppMenu();
+  pushWatchListToPage();
 }
 
 ipcMain.handle('watch:set', (_e, name, watched) => {
@@ -4552,6 +4568,36 @@ ipcMain.handle('watch:set', (_e, name, watched) => {
   if (watched) watchUser(name); else unwatchUser(name);
   return watchList.has(name.trim().toLowerCase());
 });
+
+// Marks watched users in every room's roster with .lit-watched (styled by
+// watchedRosterCSS). Injected once per page load; later calls only update the list.
+// NOTE: injected template — keep it free of backslashes and regex literals.
+function pushWatchListToPage() {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.executeJavaScript(`
+    (function(list) {
+      if (typeof Candy === 'undefined' || !window.jQuery) return;
+      if (!window._litWatch) {
+        var names = new Set();
+        function mark(el) {
+          var nick = String(el.getAttribute('data-nick') || '').trim().toLowerCase();
+          el.classList.toggle('lit-watched', !!nick && names.has(nick));
+        }
+        function sync() {
+          document.querySelectorAll('.roster-pane .user[data-nick]').forEach(mark);
+        }
+        window.jQuery(Candy).on('candy:view.roster.after-update.litwatch', function(e, a) {
+          var el = a && a.element && a.element[0];
+          if (el && el.getAttribute) mark(el);
+        });
+        window._litWatch = {
+          set: function(l) { names = new Set(l); sync(); }
+        };
+      }
+      window._litWatch.set(list);
+    })(${JSON.stringify([...watchList])});0
+  `).catch(() => {});
+}
 
 // Prompt for a username (pre-filled with a best guess) and add it to the watch list.
 async function addWatchedUserViaPrompt(targetWin, prefill = '') {
