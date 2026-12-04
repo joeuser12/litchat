@@ -6,6 +6,13 @@ so keep the heading format `## [x.y.z] - YYYY-MM-DD`.
 
 Versions before 0.9.0 are not listed here; see the [tags](https://github.com/joeuser12/litchat/tags).
 
+## [0.9.35] - 2026-12-04
+
+### Added
+- **Private messages show which room they came from.** A private chat tab now reads
+  "@nick (room)", and the notification says "DM from nick (room)". If the same person messages you
+  from two different rooms, the two tabs are now easy to tell apart.
+
 ## [0.9.34] - 2026-12-02
 
 ### Added

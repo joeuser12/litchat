@@ -426,6 +426,14 @@ function paneJidOf(from) {
   return slash === -1 ? unescapeJid(from) : unescapeJid(from.slice(0, slash)) + from.slice(slash);
 }
 
+// Room a MUC private message came through ("nudist" from
+// "nudist@conference…/Nick"), unescaped; null for a bare-JID sender.
+function pmRoomOf(from) {
+  if (!from || from.indexOf('/') === -1) return null;
+  const bare = unescapeJid(from.slice(0, from.indexOf('/')));
+  return settings.favourites?.[bare]?.name || bare.split('@')[0] || null;
+}
+
 async function notifyDMs(messages) {
   // Most batches carry no DM at all; don't ask the page for its active tab then.
   if (!messages.some(m => m.type === 'chat' && m.direction === 'received')) return;
@@ -445,8 +453,9 @@ async function notifyDMs(messages) {
     if (isIgnored(nickOf(m.from))) continue;
     if (activePaneJid && paneJidOf(m.from) === activePaneJid) continue;
     const nick = nickOf(m.from);
+    const room = pmRoomOf(m.from);
     sendNotification({
-      title: `DM from ${nick}`,
+      title: room ? `DM from ${nick} (${room})` : `DM from ${nick}`,
       body: (m.body || '').length > 120 ? m.body.slice(0, 120) + '…' : (m.body || ''),
     });
     if (settings.prefs?.away && m.from && m.body) {
@@ -1156,6 +1165,7 @@ function createWindow() {
         injectEmojiPicker();
         injectMediaParser();
         injectDMHistory();
+        injectPMRoomLabels();
         injectImageSharing();
         // After readyPoll succeeds the BOSH connection may still be stalled (e.g.
         // because an existing browser session holds the slot). Watch for rooms to
@@ -2016,6 +2026,49 @@ function injectIgnore() {
         window._litIgnore.set(list);
         importNative();
       }).catch(function() {});
+    })();
+  `).catch(() => {});
+}
+
+// A private chat tab reads "@Nick"; add the room the PM came through, taken from
+// the tab's data-roomjid ("nudist@conference…/Nick", room part already unescaped).
+// The same nick PMing from two rooms gets two tabs, so this also tells them apart.
+function injectPMRoomLabels() {
+  win.webContents.executeJavaScript(`
+    (function() {
+      if (window._litPMRoomLabels) return;
+      window._litPMRoomLabels = true;
+      var css = document.createElement('style');
+      css.textContent = '#chat-tabs .lit-pm-room{opacity:.65;font-size:.9em}';
+      document.head.appendChild(css);
+
+      function label(li) {
+        if (li.dataset.roomtype !== 'chat') return false;
+        var jid = li.dataset.roomjid || '';
+        var at = jid.indexOf('@');
+        var a = li.querySelector(':scope > a.label');
+        if (at < 1 || !a || a.querySelector('.lit-pm-room')) return false;
+        var span = document.createElement('span');
+        span.className = 'lit-pm-room';
+        span.textContent = ' (' + jid.slice(0, at) + ')';
+        a.appendChild(span);
+        a.title = a.textContent;   // full text when fitTabs crops the tab
+        return true;
+      }
+      function scan() {
+        var changed = false;
+        document.querySelectorAll('#chat-tabs > li[data-roomtype="chat"]').forEach(function(li) {
+          if (label(li)) changed = true;
+        });
+        // Candy sized the tabs for the shorter label; re-fit for the longer one.
+        if (changed) try { Candy.View.Pane.Chat.fitTabs(); } catch (e) {}
+      }
+      (function arm() {
+        var tabs = document.getElementById('chat-tabs');
+        if (!tabs) { setTimeout(arm, 1000); return; }
+        scan();
+        new MutationObserver(scan).observe(tabs, { childList: true, subtree: true });
+      })();
     })();
   `).catch(() => {});
 }
