@@ -6,6 +6,14 @@ so keep the heading format `## [x.y.z] - YYYY-MM-DD`.
 
 Versions before 0.9.0 are not listed here; see the [tags](https://github.com/joeuser12/litchat/tags).
 
+## [0.9.36] - 2026-12-05
+
+### Fixed
+- **macOS no longer asks for microphone access.** Lit Chat was letting literotica.com pages use the
+  microphone and camera, so macOS asked the user for permission. The app doesn't need either, so it
+  now refuses them for every page. Each refused request is written to `page-errors.log` with the page
+  that asked.
+
 ## [0.9.35] - 2026-12-04
 
 ### Added

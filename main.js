@@ -6625,8 +6625,22 @@ Promise.all([app.whenReady(), instanceClaim]).then(([, isPrimary]) => {
     catch { return false; }
   };
   const ANY_SITE_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock']);
+  // Camera and microphone are refused for every page, literotica.com included: the app
+  // has no use for them, and on macOS a grant here makes the system ask the user for
+  // microphone access. Each refusal is logged (at most once a minute per page) so a
+  // bug report shows which page asked.
+  const mediaRefusalsLogged = new Map(); // requestingUrl → last logged time
   sess.setPermissionRequestHandler((webContents, permission, callback, details) => {
     if (permission === 'notifications') return callback(false);
+    if (permission === 'media') {
+      const url = String(details.requestingUrl || '');
+      const now = Date.now();
+      if (!(now - (mediaRefusalsLogged.get(url) || 0) < 60_000)) {
+        mediaRefusalsLogged.set(url, now);
+        appendErrorLog({ what: 'media permission refused', url, mediaTypes: details.mediaTypes });
+      }
+      return callback(false);
+    }
     callback(ANY_SITE_PERMISSIONS.has(permission) || isLitOrigin(details.requestingUrl));
   });
 
