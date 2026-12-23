@@ -58,3 +58,14 @@ test("unknown or out-of-range entities are left as written", () => {
   const { decodeEntities } = require('./link-meta');
   expect(decodeEntities('&bogus; &#x110000; &#0; a&b')).toBe('&bogus; &#x110000; &#0; a&b');
 });
+
+test("characters whose lower case is longer do not shift the offsets", () => {
+  // U+0130 lower-cases to two code units; offsets from such a copy pointed
+  // past the real tags.
+  const pre = '\u0130'.repeat(8);
+  expect(parseLinkMeta(pre + '<title>Hello</title>').title).toBe('Hello');
+  const r = parseLinkMeta(pre.repeat(4) + '<META property="og:title" content="T"><meta property="og:image" content="/x">' + pre + '<Title>\u0130 x</Title>');
+  expect(r.title).toBe('T');
+  expect(r.image).toBe('/x');
+  expect(parseLinkMeta(pre + '<TITLE>\u0130stanbul</TITLE>').title).toBe('\u0130stanbul');
+});

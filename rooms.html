@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Vp/RasF9jQWXL36rXmMkcnSEr7NpgEl/VsYbu9tFF0g='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <title>Rooms</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -197,7 +198,7 @@
         const isNM  = favourites[r.jid]?.notifyMessage ?? false;
         return `
           <div class="room-row" data-jid="${esc(r.jid)}">
-            <span class="room-count">${r.count}</span>
+            <span class="room-count">${esc(r.count)}</span>
             <span class="room-name">${esc(r.name)}</span>
             <button class="join-btn">Join</button>
             ${isFav ? `

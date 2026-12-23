@@ -1,6 +1,6 @@
 {
   "name": "lit-chat",
-  "version": "0.9.37",
+  "version": "0.9.38",
   "description": "Electron wrapper for chat.literotica.com",
   "homepage": "https://chat.literotica.com",
   "author": {
@@ -13,15 +13,24 @@
     "build:linux": "electron-builder --linux",
     "build:win": "electron-builder --win",
     "build:mac": "electron-builder --mac",
-    "build:all": "electron-builder --linux --win"
+    "build:all": "electron-builder --linux --win",
+    "test": "bun test"
   },
   "devDependencies": {
-    "electron": "^43.1.0",
-    "electron-builder": "^26.15.3"
+    "electron": "^43.10.1",
+    "electron-builder": "^26.18.1"
   },
   "build": {
     "appId": "com.literotica.chat",
     "productName": "Lit Chat",
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false,
+      "resetAdHocDarwinSignature": true
+    },
     "publish": {
       "provider": "github",
       "owner": "joeuser12",
@@ -36,13 +45,27 @@
       "media-parse.js",
       "link-meta.js",
       "preview-guard.js",
+      "preview-fetch.js",
+      "written-to.js",
+      "link-session.js",
       "away-reply.js",
+      "notify-guard.js",
       "ignore.js",
       "caps.js",
+      "caps-handshake.js",
+      "ignore-page.js",
       "context-menu.js",
       "friendly-error.js",
+      "strip-metadata.js",
+      "upload-limits.js",
+      "origins.js",
+      "permissions.js",
+      "local-window.js",
+      "page-input.js",
       "notes.js",
       "watch.js",
+      "updater-policy.js",
+      "safe-file.js",
       "log-viewer.html",
       "log-viewer-preload.js",
       "rooms.html",
@@ -87,6 +110,6 @@
     }
   },
   "dependencies": {
-    "electron-updater": "^6.8.3"
+    "electron-updater": "^6.8.12"
   }
 }

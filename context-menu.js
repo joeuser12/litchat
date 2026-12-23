@@ -88,4 +88,18 @@ function buildChatContextMenu(params, { copyText, openUrl }) {
   return template;
 }
 
-module.exports = { buildChatContextMenu, urlFromSelection, menuLabelUrl, canOpenPageInBrowser };
+// The menus' "Copy ..." items. Electron's clipboard.writeText returned nothing up
+// to Electron 43 (and could throw); from Electron 44 it returns a Promise. Either
+// way a failed copy is logged: a throw must not escape the menu click, and a
+// rejected Promise must not become an unhandled rejection.
+function copyTextSafely(clipboard, text, log = console.warn) {
+  const fail = err => log('[clipboard] copy failed:', err?.message || err);
+  try {
+    const result = clipboard.writeText(text);
+    if (result && typeof result.then === 'function') result.then(undefined, fail);
+  } catch (err) {
+    fail(err);
+  }
+}
+
+module.exports = { buildChatContextMenu, urlFromSelection, menuLabelUrl, canOpenPageInBrowser, copyTextSafely };

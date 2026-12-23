@@ -85,3 +85,45 @@ test('pages that need the app\'s login are not offered for opening in the browse
   expect(canOpenPageInBrowser('https://example.com/my/page')).toBe(true);
   expect(canOpenPageInBrowser('about:blank')).toBe(false);
 });
+
+const { copyTextSafely } = require('./context-menu');
+
+test('copyTextSafely writes the text with a synchronous clipboard (Electron 43 and earlier)', () => {
+  const written = [];
+  const logged = [];
+  copyTextSafely({ writeText: t => { written.push(t); } }, 'https://example.test/', (...a) => logged.push(a));
+  expect(written).toEqual(['https://example.test/']);
+  expect(logged).toEqual([]);
+});
+
+test('copyTextSafely logs a synchronous throw instead of letting it escape the menu click', () => {
+  const logged = [];
+  expect(() => copyTextSafely({ writeText: () => { throw new Error('no display'); } }, 'x', (...a) => logged.push(a))).not.toThrow();
+  expect(logged.length).toBe(1);
+  expect(String(logged[0][1])).toContain('no display');
+});
+
+test('copyTextSafely writes the text with a Promise-returning clipboard (Electron 44 and later)', async () => {
+  const written = [];
+  const logged = [];
+  copyTextSafely({ writeText: t => { written.push(t); return Promise.resolve(); } }, 'hello', (...a) => logged.push(a));
+  await new Promise(r => setTimeout(r, 0));
+  expect(written).toEqual(['hello']);
+  expect(logged).toEqual([]);
+});
+
+test('copyTextSafely handles a rejected Promise, so it never becomes an unhandled rejection', async () => {
+  const logged = [];
+  const unhandled = [];
+  const onUnhandled = r => unhandled.push(r);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    copyTextSafely({ writeText: () => Promise.reject(new Error('denied')) }, 'x', (...a) => logged.push(a));
+    await new Promise(r => setTimeout(r, 10));
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  expect(unhandled).toEqual([]);
+  expect(logged.length).toBe(1);
+  expect(String(logged[0][1])).toContain('denied');
+});

@@ -11,6 +11,7 @@
 // private chats rather than being tied to one occupant JID.
 const fs = require('fs');
 const path = require('path');
+const { writeFileAtomic, readJsonFile } = require('./safe-file');
 
 const CAPS_FILE = path.join(process.env.LIT_USERDATA || __dirname, 'peercaps.json');
 
@@ -23,20 +24,19 @@ function normNick(s) {
 // handshake protocol version, so a future revision can tell old peers apart.
 function loadCaps(file = CAPS_FILE) {
   const map = new Map();
-  try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    for (const e of Array.isArray(raw) ? raw : []) {
-      const key = normNick(e && e.name);
-      if (key) map.set(key, { name: String(e.name).trim(), version: String(e.version || '?'), lastSeen: e.lastSeen || null });
-    }
-  } catch { /* missing or unreadable → nobody known yet */ }
+  // Missing → nobody known yet. Damaged → the same, but a copy is kept aside
+  // first (see readJsonFile).
+  for (const e of readJsonFile(file, Array.isArray) || []) {
+    const key = normNick(e && e.name);
+    if (key) map.set(key, { name: String(e.name).trim(), version: String(e.version || '?'), lastSeen: e.lastSeen || null });
+  }
   return map;
 }
 
 function saveCaps(map, file = CAPS_FILE) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const list = [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
-  fs.writeFileSync(file, JSON.stringify(list, null, 2));
+  writeFileAtomic(file, JSON.stringify(list, null, 2));
 }
 
 // Returns true when the stored entry actually changed, so callers can skip a

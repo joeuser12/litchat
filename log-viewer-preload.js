@@ -1,13 +1,23 @@
 const { contextBridge, ipcRenderer } = require('electron');
 const { readNote, saveNote } = require('./notes');
 const { loadWatchList } = require('./watch');
-const { nickOf, roomOf, peerName, msgSig, readAllMessages } = require('./logstore');
+const { nickOf, roomOf, peerName, msgSigs, readAllMessages } = require('./logstore');
 
-function decorate(m) {
-  return { ...m, sig: msgSig(m), fromUser: nickOf(m.from), toUser: nickOf(m.to), room: roomOf(m) };
+function decorate(m, sig) {
+  return { ...m, sig, fromUser: nickOf(m.from), toUser: nickOf(m.to), room: roomOf(m) };
 }
 
-contextBridge.exposeInMainWorld('logAPI', {
+// The last `limit` of `msgs`, decorated. Signatures are worked out on the whole
+// list, which tells exact duplicates apart (see msgSigs in logstore.js).
+function decorateLast(msgs, limit = msgs.length) {
+  const start = Math.max(0, msgs.length - limit);
+  const sigs = msgSigs(msgs, start);
+  return msgs.slice(start).map((m, i) => decorate(m, sigs[i]));
+}
+
+// Only in the page this was written for: should the window ever end up on
+// another page, that page gets nothing (see local-window.js).
+if (location.protocol === 'file:' && location.pathname.endsWith('/log-viewer.html')) contextBridge.exposeInMainWorld('logAPI', {
   listUsers() {
     const users = new Set();
     for (const m of readAllMessages()) {
@@ -19,7 +29,7 @@ contextBridge.exposeInMainWorld('logAPI', {
 
   queryUser(username) {
     const target = username.toLowerCase();
-    return readAllMessages(m => peerName(m) === target).map(decorate);
+    return decorateLast(readAllMessages(m => peerName(m) === target));
   },
 
   // The `limit` most recent DM partners, each with at most `perPeer` of their
@@ -40,7 +50,7 @@ contextBridge.exposeInMainWorld('logAPI', {
       .map(({ peer, msgs }) => ({
         peer,
         total: msgs.length,
-        messages: msgs.slice(-perPeer).map(m => ({ ...decorate(m), room: null })),
+        messages: decorateLast(msgs, perPeer).map(m => ({ ...m, room: null })),
       }));
   },
 
@@ -57,7 +67,7 @@ contextBridge.exposeInMainWorld('logAPI', {
     if (!query || query.trim().length < 2) return [];
     const q = query.toLowerCase();
     const msgs = readAllMessages(m => m.body && m.body.toLowerCase().includes(q));
-    return msgs.slice(-limit).map(decorate);
+    return decorateLast(msgs, limit);
   },
 
   readNote,

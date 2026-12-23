@@ -3,29 +3,8 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
-// Writes through a temp file and a rename, so a crash or power cut mid-write
-// leaves the previous file intact instead of a truncated one.
-function writeFileAtomic(file, data) {
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
-}
-
-// Reads a JSON file. Missing → null. Unreadable or corrupt → the file is kept as
-// <file>.corrupt-<time> (so the next save can't destroy what's left of it), the
-// problem is recorded in damagedFiles, and null is returned.
-const damagedFiles = [];
-function readJsonFile(file) {
-  let text;
-  try { text = fs.readFileSync(file, 'utf8'); }
-  catch (e) { if (e.code === 'ENOENT') return null; text = null; }
-  try { if (text !== null) return JSON.parse(text); } catch {}
-  const backup = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-  try { fs.copyFileSync(file, backup); } catch {}
-  damagedFiles.push({ file, backup });
-  console.error('[settings] could not read', file, '— kept a copy as', backup);
-  return null;
-}
+// Atomic saves, and JSON loads that keep a damaged file aside (see safe-file.js).
+const { writeFileAtomic, readJsonFile, damagedFiles } = require('./safe-file');
 
 // ── Profile system ─────────────────────────────────────────────────────────
 // Must run before any other requires so logger/watch/notes inherit LIT_USERDATA.
@@ -187,19 +166,32 @@ function releaseInstance() {
 }
 app.on('will-quit', releaseInstance);
 
-const { extractMessages, writeMessages, unescapeXml } = require('./logger');
+const { extractMessages, extractPresence: parsePresence, writeMessages } = require('./logger');
 const { isBoshRequest, isLiteroticaUrl } = require('./bosh-filter');
-const { messagesWithPeer, rewriteLogs, msgSig, peerName, roomOf, withoutLoggedReplays } = require('./logstore');
+const { isChatUrl, hasOrigin, AUTH_ORIGIN, WWW_ORIGIN } = require('./origins');
+const { isPermissionAllowed } = require('./permissions');
+const { guardLocalWindow, isFromLocalPage } = require('./local-window');
+const { MAX_HIDDEN_ROOMS, isRoomJid, sanitizePageError, createRateLimiter } = require('./page-input');
+const { messagesWithPeer, warmPeerIndex, rewriteLogs, deleteBySig, peerName, roomOf, withoutLoggedReplays } = require('./logstore');
+warmPeerIndex();   // indexes the private messages in the background (see logstore.js)
 const { parsePhotoBody } = require('./media-parse');
 const { loadWatchList, saveWatchList } = require('./watch');
 const { loadIgnoreList, saveIgnoreList, addTo: addIgnore, removeFrom: removeIgnore, normNick } = require('./ignore');
 const { loadCaps, saveCaps, recordCap, hasCap } = require('./caps');
-const { buildChatContextMenu, urlFromSelection, menuLabelUrl, canOpenPageInBrowser } = require('./context-menu');
+const { capsHandshakeStep } = require('./caps-handshake');
+const { logSenderNick } = require('./ignore-page');
+const { buildChatContextMenu, urlFromSelection, menuLabelUrl, canOpenPageInBrowser, copyTextSafely } = require('./context-menu');
 const { friendlyFetchError } = require('./friendly-error');
 const stories = require('./stories-api');
 const { parseLinkMeta } = require('./link-meta');
-const { isPreviewableUrl, resolvesToPublic } = require('./preview-guard');
-const { initialHistory, addToHistory, modelMessages, buildLlamaPrompt, replyDelay, MAX_REPLIES: MAX_AWAY_REPLIES } = require('./away-reply');
+const { OUTSIDE_PARTITION, linkSessionKind, leavesSession } = require('./link-session');
+const { isPreviewableUrl, isPreviewImageUrl, previewImageUrl } = require('./preview-guard');
+const { fetchGuarded, pinnedRequest, USER_AGENT: PREVIEW_USER_AGENT, HTML_TYPE: PREVIEW_HTML_TYPE, IMAGE_TYPE: PREVIEW_IMAGE_TYPE } = require('./preview-fetch');
+const { loadWrittenTo, saveWrittenTo, autoReplyTracker, recordSent, recordFromHistory, autoloadAllowed, autoloadMode, peerKey } = require('./written-to');
+const { markupBody, plainTitle, createNotifyLimiter, takeNotification, foldedSummary, summaryNotification } = require('./notify-guard');
+const { initialHistory, addToHistory, modelMessages, llamaChatMessages, replyDelay, MAX_REPLIES: MAX_AWAY_REPLIES,
+  cleanReply, createReplyLimits, canTrack, reserveReply, MAX_PEOPLE: MAX_AWAY_PEOPLE, MAX_REPLY_TOKENS, MAX_LOCAL_TOKENS } = require('./away-reply');
+const updaterPolicy = require('./updater-policy');
 
 const USER_CSS        = path.join(PROFILE_DIR, 'user.css');
 const USER_JS         = path.join(PROFILE_DIR, 'user.js');
@@ -262,16 +254,18 @@ function saveSettings() {
 const settings = loadSettings();
 
 // photo-meta: maps image hash → { nativeUrl } for linked images so thumbnails survive album expiry
-let photoMeta = {};
-try { photoMeta = JSON.parse(fs.readFileSync(PHOTO_META_FILE, 'utf8')); } catch {}
+let photoMeta = readJsonFile(PHOTO_META_FILE, v => !!v && typeof v === 'object' && !Array.isArray(v)) || {};
 function savePhotoMeta() {
-  try { fs.writeFileSync(PHOTO_META_FILE, JSON.stringify(photoMeta)); } catch {}
+  try { writeFileAtomic(PHOTO_META_FILE, JSON.stringify(photoMeta)); } catch {}
 }
 let cssKeys = []; // keys returned by insertCSS; needed to remove on theme change
 
 let watchList = loadWatchList();           // Set of lowercased nicks to watch
 let ignoreList = loadIgnoreList();         // Map lowercased nick → display name (see ignore.js)
 let peerCaps   = loadCaps();               // Map lowercased nick → { name, version, lastSeen } (see caps.js)
+const writtenTo = loadWrittenTo();         // Set of lowercased nicks sent a private message (see written-to.js)
+const autoReplies = autoReplyTracker();    // away replies on their way out, which don't count as writing to someone
+require('./notes').loadNotes();            // read here only so a damaged notes file is reported at startup
 // Lists saved before v0.9.29 can name people who don't run LitChat: a bounced
 // hello was recorded as theirs (see onMessage in injectCaps), and a listed peer
 // is never greeted again, so a wrong entry stayed wrong. Nothing tells those
@@ -287,7 +281,7 @@ const isIgnored = nick => ignoreList.has(normNick(nick));
 let onlineWatched = new Map();             // watched nick → Set of rooms we can see them in (this page load)
 let presenceNotifyReady = false;           // false during startup roster flood
 const joinedRooms = new Set();             // rooms whose own-join presence arrived this page load
-let awayRepliedTo = new Set();             // JIDs already sent an away-reply this away session
+let awayLimits = createReplyLimits();      // away-reply limits across senders, this away session
 
 const ROOM_IDLE_MS        = 5 * 60 * 1000;  // 5-minute idle window for room notifications
 const KEYWORD_COOLDOWN_MS = 60 * 1000;      // min gap between keyword alerts for the same room
@@ -304,7 +298,7 @@ protocol.registerSchemesAsPrivileged([
 let awayConversations = new Map();         // per-sender LLM away-reply state (see queueLlmAwayReply)
 
 // Auto-updater state — read by createAppMenu() to reflect current status
-let updateState = 'idle';   // 'idle' | 'checking' | 'downloading' | 'ready'
+let updateState = 'idle';   // 'idle' | 'checking' | 'downloading' | 'ready' | 'failed' | 'elsewhere' | 'available' (notify mode)
 let updateVersion = null;
 let _autoUpdater = null;
 // Each release's page carries its CHANGELOG.md section as the release notes.
@@ -315,6 +309,8 @@ const RELEASES_URL = 'https://github.com/joeuser12/litchat/releases';
 // run would download the NSIS installer and quietly turn the portable exe the user
 // placed somewhere deliberately into an ordinary installed app. Updates are manual there.
 const IS_PORTABLE = !!process.env.PORTABLE_EXECUTABLE_FILE;
+// 'auto', 'notify' or 'none'; see updateMode in updater-policy.js.
+const UPDATE_MODE = updaterPolicy.updateMode({ isPackaged: app.isPackaged, platform: process.platform, isPortable: IS_PORTABLE });
 
 // Windows only shows an app's notifications when the app's AppUserModelID
 // matches a Start Menu shortcut carrying the same ID. The installer creates that
@@ -455,24 +451,65 @@ async function notifyDMs(messages) {
     if (activePaneJid && paneJidOf(m.from) === activePaneJid) continue;
     const nick = nickOf(m.from);
     const room = pmRoomOf(m.from);
-    sendNotification({
-      title: room ? `DM from ${nick} (${room})` : `DM from ${nick}`,
-      body: (m.body || '').length > 120 ? m.body.slice(0, 120) + '…' : (m.body || ''),
-    });
-    if (settings.prefs?.away && m.from && m.body) {
+    if (takeNotification(dmNotifyLimit, nick, Date.now())) {
+      sendNotification({
+        title: room ? `DM from ${nick} (${room})` : `DM from ${nick}`,
+        body: (m.body || '').length > 120 ? m.body.slice(0, 120) + '…' : (m.body || ''),
+      });
+    } else {
+      scheduleDmSummary();
+    }
+    // Only a message that arrived live is answered, not one delivered late
+    // (offline storage, delay-stamped) or in the login flood before
+    // presenceNotifyReady.
+    if (settings.prefs?.away && m.from && m.body && !m.delayed && presenceNotifyReady) {
       const awayMsg = settings.prefs.awayMessage || "I'm currently away.";
       if (awayMsg.startsWith('llama-server:') || awayMsg.startsWith('openrouter:')) {
         queueLlmAwayReply(m.from, m.body);
-      } else if (!awayRepliedTo.has(m.from)) {
-        // Static reply — one per sender
-        awayRepliedTo.add(m.from);
-        sendAwayReply(m.from, awayMsg);
+      } else {
+        queueStaticAwayReply(m.from, awayMsg);
       }
     }
   }
 }
 
+// DM notifications past the rate limit are shown as one summary when the
+// limiter's window ends (see notify-guard.js).
+const dmNotifyLimit = createNotifyLimiter();
+let dmSummaryTimer = null;
+function scheduleDmSummary() {
+  if (dmSummaryTimer) return;
+  dmSummaryTimer = setTimeout(() => {
+    dmSummaryTimer = null;
+    const summary = foldedSummary(dmNotifyLimit, Date.now());
+    if (summary) sendNotification(summaryNotification(summary));
+  }, dmNotifyLimit.windowMs);
+}
+
+// The person an away reply goes to: their nick, the same through any room or
+// resource (see away-reply.js).
+const awayPerson = jid => normNick(nickOf(jid));
+
+function awayLimitReached(who) {
+  if (awayLimits.logged) return;
+  awayLimits.logged = true;
+  console.warn('[away] reply limit reached (first refused:', who + ')');
+}
+
+// Static reply: one per person, within the limits across senders.
+function queueStaticAwayReply(toJid, msg) {
+  const person = awayPerson(toJid);
+  if (awayLimits.people.has(person)) return;
+  const wait = reserveReply(awayLimits, person, Date.now());
+  if (wait === null) { awayLimitReached(toJid); return; }
+  const limits = awayLimits;
+  setTimeout(() => {
+    if (settings.prefs?.away && awayLimits === limits) sendAwayReply(toJid, msg);
+  }, wait);
+}
+
 function sendAwayReply(toJid, msg) {
+  autoReplies.note(toJid, msg);
   win.webContents.executeJavaScript(`
     (function() {
       try {
@@ -552,18 +589,19 @@ async function detectLlamaArch(endpoint) {
 // that sender's replies stuck behind it forever.
 const LLM_TIMEOUT_MS = 120_000;
 
+// The OpenAI-style chat endpoint: llama-server applies the model's own chat
+// template to role-tagged messages, so nothing in a DM can pose as another turn.
 async function callLlamaServer(endpoint, messages) {
   const http = require('http');
   const arch = await detectLlamaArch(endpoint);
-  const prompt = buildLlamaPrompt(arch, messages);
   const body = JSON.stringify({
-    prompt,
+    messages: llamaChatMessages(arch, messages),
     stream: false,
-    n_predict: 1024,
-    stop: ['<|im_end|>', '<|endoftext|>', '<end_of_turn>'],
+    max_tokens: MAX_LOCAL_TOKENS,
+    ...(arch === 'qwen3' ? { chat_template_kwargs: { enable_thinking: false } } : {}),
   });
   const opts = {
-    path: '/completion',
+    path: '/v1/chat/completions',
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
     ...(endpoint.socketPath
@@ -577,7 +615,7 @@ async function callLlamaServer(endpoint, messages) {
       res.on('end', () => {
         try {
           const parsed = JSON.parse(data);
-          const reply = (parsed.content || '').replace(/<think>[\s\S]*?<\/think>\s*/g, '').trim();
+          const reply = cleanReply(parsed.choices?.[0]?.message?.content);
           if (!reply) console.error('[away/llama] unexpected response:', JSON.stringify(parsed).slice(0, 300));
           resolve(reply || '');
         } catch (e) { reject(e); }
@@ -597,7 +635,7 @@ function loadOpenRouterKey() {
 
 async function callOpenRouter(model, apiKey, messages) {
   const https = require('https');
-  const body = JSON.stringify({ model, messages, stream: false });
+  const body = JSON.stringify({ model, messages, stream: false, max_tokens: MAX_REPLY_TOKENS });
   const opts = {
     hostname: 'openrouter.ai',
     path: '/api/v1/chat/completions',
@@ -617,7 +655,7 @@ async function callOpenRouter(model, apiKey, messages) {
       res.on('end', () => {
         try {
           const parsed = JSON.parse(data);
-          const reply = parsed.choices?.[0]?.message?.content?.trim() || '';
+          const reply = cleanReply(parsed.choices?.[0]?.message?.content);
           if (!reply) console.error('[away/openrouter] unexpected response:', JSON.stringify(parsed).slice(0, 300));
           resolve(reply);
         } catch (e) { reject(e); }
@@ -647,6 +685,10 @@ function loadDMHistory(toJid) {
 function queueLlmAwayReply(toJid, userText) {
   let st = awayConversations.get(toJid);
   if (!st) {
+    if (awayConversations.size >= MAX_AWAY_PEOPLE || !canTrack(awayLimits, awayPerson(toJid))) {
+      awayLimitReached(toJid);
+      return;
+    }
     st = { history: initialHistory(loadDMHistory(toJid), userText), inFlight: false, timer: null, lastReplyAt: 0, replies: 0 };
     awayConversations.set(toJid, st);
   }
@@ -655,14 +697,18 @@ function queueLlmAwayReply(toJid, userText) {
 }
 
 function scheduleLlmAwayReply(toJid, st) {
-  const delay = replyDelay(st, Date.now());
-  if (delay === null) {
+  const now = Date.now();
+  const pace = replyDelay(st, now);
+  if (pace === null) {
     if (st.replies >= MAX_AWAY_REPLIES && !st.capLogged) {
       st.capLogged = true;
       console.warn('[away] reply limit reached for', toJid);
     }
     return;
   }
+  // The limits across senders: per person, in total, and spaced out.
+  const delay = reserveReply(awayLimits, awayPerson(toJid), now, now + pace);
+  if (delay === null) { awayLimitReached(toJid); return; }
   st.timer = setTimeout(() => {
     st.timer = null;
     runLlmAwayReply(toJid, st).catch(e => console.error('[away] error:', e.message));
@@ -721,26 +767,10 @@ function unescapeJid(jid) {
     .replace(/\\5c/g, '\\');
 }
 
-// Extracts presence stanzas from a BOSH XML body.
-// Parses full elements so we can detect MUC self-join reflections (status code 110).
+// Presence stanzas of a BOSH XML body (parsed structurally in logger.js), with
+// the lowercased nick each one is about. isSelf marks a MUC self-join reflection.
 function extractPresence(xml) {
-  const out = [];
-  // Match full presence elements (self-closing or with body)
-  const re = /<presence\b([^>]*?)(?:\/\s*>|>([\s\S]*?)<\/presence>)/g;
-  let m;
-  while ((m = re.exec(xml)) !== null) {
-    const attrs = m[1];
-    const inner = m[2] || '';
-    const rawFrom = (attrs.match(/\bfrom=["']([^"']+)["']/) || [])[1];
-    const from = rawFrom && unescapeXml(rawFrom);   // attribute values arrive XML-escaped
-    const type = (attrs.match(/\btype=["']([^"']+)["']/) || [])[1] || 'available';
-    if (from && (type === 'available' || type === 'unavailable')) {
-      // status code 110 = MUC server reflecting our own join back to us
-      const isSelf = /code=["']110["']/.test(inner);
-      out.push({ nick: nickOf(from).toLowerCase(), from, type, isSelf });
-    }
-  }
-  return out;
+  return parsePresence(xml).map(p => ({ nick: nickOf(p.from).toLowerCase(), ...p }));
 }
 
 // Unescaped room JID of a MUC presence's from ("room@conference…/Nick").
@@ -965,12 +995,15 @@ function createWindow() {
     // on www.literotica.com; bring the window back to the chat.
     try {
       const here = new URL(win.webContents.getURL());
-      if (here.hostname === 'www.literotica.com' && !here.pathname.startsWith('/authenticate')) {
+      if (here.origin === WWW_ORIGIN && !here.pathname.startsWith('/authenticate')) {
         win.loadURL(CHAT_URL).catch(() => {});
         return;
       }
     } catch {}
     injectStanzaGuard();
+    // As early as the stanza guard, so the ignore hooks are in before Candy
+    // shows a message; it waits in the page for Candy (see ensureIgnoreInPage).
+    injectIgnore().catch(() => {});
     // Detect server error pages (e.g. 500 Internal Server Error) and auto-reload
     // instead of leaving the user staring at a blank or cryptic error screen.
     const pageText = await win.webContents.executeJavaScript(
@@ -1046,7 +1079,7 @@ function createWindow() {
         return a ? a.href : null;
       })()`).catch(() => null);
       let target = null;
-      try { if (enterHref && new URL(enterHref).hostname === 'chat.literotica.com') target = enterHref; } catch {}
+      if (enterHref && isChatUrl(enterHref)) target = enterHref;
       const landingUrl = win.webContents.getURL();   // a delayed try only runs if the user is still here
       if (target) {
         const delay = autoEnters === 0 ? 0 : 30_000;
@@ -1158,7 +1191,7 @@ function createWindow() {
         })();
         // Suppress presence notifications briefly while the initial roster flood passes
         setTimeout(() => { if (gen === pageLoadGen) presenceNotifyReady = true; }, 5000);
-        injectIgnore();
+        ensureIgnoreInPage(gen);
         pushWatchListToPage();
         injectCaps();
         injectNavButtons();
@@ -1216,14 +1249,13 @@ function createWindow() {
   });
   win.webContents.on('will-navigate', (e, url) => {
     try {
-      const u = new URL(url);
-      if (u.hostname === 'chat.literotica.com') return;
+      if (isChatUrl(url)) return;
       // Logging in: the site's script normally logs in with a fetch() to
       // auth.literotica.com, but if it doesn't take over, the landing page's form
       // POSTs there as a navigation. Diverting that into a link window would load
       // the URL without the form data, so let it through, and only outside the
       // chat itself: a literotica link clicked in a room still opens its own window.
-      if (u.hostname === 'auth.literotica.com' && !isInChat()) return;
+      if (hasOrigin(url, AUTH_ORIGIN) && !isInChat()) return;
       e.preventDefault();
       openLinkWindow(url);
     } catch { e.preventDefault(); }
@@ -1233,7 +1265,7 @@ function createWindow() {
   // paste and for copying a link address. If the page handles the right-click itself
   // (photo thumbnails do) Electron never emits this event.
   win.webContents.on('context-menu', (_e, params) => {
-    const template = buildChatContextMenu(params, { copyText: t => clipboard.writeText(t), openUrl: openExternalSafe });
+    const template = buildChatContextMenu(params, { copyText: t => copyTextSafely(clipboard, t), openUrl: openExternalSafe });
     if (template.length) Menu.buildFromTemplate(template).popup({ window: win });
   });
 }
@@ -1293,8 +1325,8 @@ function injectDialogTheme(wc) {
 // True while the main window shows the chat itself (not the landing or login page).
 function isInChat() {
   try {
-    const u = new URL(win.webContents.getURL());
-    return u.hostname === 'chat.literotica.com' && u.pathname.startsWith('/chat');
+    const here = win.webContents.getURL();
+    return isChatUrl(here) && new URL(here).pathname.startsWith('/chat');
   } catch { return false; }
 }
 
@@ -1333,14 +1365,18 @@ function openLogViewer() {
       preload: path.join(__dirname, 'log-viewer-preload.js'),
     },
   });
+  // Links in logged messages open as link windows; the window itself stays put.
+  guardLocalWindow(logWin.webContents, { file: 'log-viewer.html', openLink: openLinkWindow });
   logWin.loadFile('log-viewer.html');
   logWin.webContents.once('did-finish-load', () => injectDialogTheme(logWin.webContents));
-  logWin.webContents.setWindowOpenHandler(({ url }) => {
-    openLinkWindow(url);
-    return { action: 'deny' };
-  });
   logWin.on('closed', () => { logWin = null; });
 }
+
+// The IPC calls behind each of the app's own windows answer only that window's page.
+const liveContents = (w) => (w && !w.isDestroyed() ? w.webContents : null);
+const fromLogViewer = (e) => isFromLocalPage(e, liveContents(logWin), 'log-viewer.html');
+const fromRoomManager = (e) => isFromLocalPage(e, liveContents(roomWin), 'rooms.html');
+const fromStoriesWindow = (e) => isFromLocalPage(e, liveContents(storiesWin), 'stories.html');
 
 async function savePageSource() {
   fs.mkdirSync(SOURCE_DIR, { recursive: true });
@@ -1550,6 +1586,8 @@ function injectCaps() {
       var wireJid = {};   // lowercased nick -> full JID exactly as seen on the wire
       var peers   = {};   // lowercased nick -> peer's protocol version
       var greeted = {};   // lowercased nick -> we have sent them a hello this session
+      var acked   = new Map(); // lowercased nick -> we have answered their hello (see caps-handshake.js)
+      var ACK_LIMIT = 500;
       var armedOn = null; // the Strophe.Connection our handlers are attached to
       var hMsg    = null; // Strophe.Handler objects, kept so we can tell whether
       var hPres   = null; // they are still registered (see arm() below)
@@ -1622,25 +1660,28 @@ function injectCaps() {
       }
 
       // Users on LitChat's ignore list get no hello or ack: either would tell
-      // someone the user is ignoring that they run LitChat.
+      // someone the user is ignoring that they run LitChat. Without the ignore
+      // filter in the page (it failed to install; see ensureIgnoreInPage) the
+      // list is unknown, so nobody is greeted or answered.
       function ignored(nick) {
-        try { return !!(window._litIgnore && window._litIgnore.has(nick)); } catch (e) { return false; }
+        try { return !window._litIgnore || !!window._litIgnore.has(nick); } catch (e) { return true; }
       }
+
+      ${capsHandshakeStep.toString()}
 
       function onCaps(stanza, x, from) {
         var nick = nickOf(from);
         if (!nick) return;
         var kind = x.getAttribute('t');
         var version = x.getAttribute('v') || '?';
+        var type = stanza.getAttribute('type');
         stats.recv++;
-        stats.last = { nick: nick, kind: kind, v: version, at: new Date().toISOString() };
-        if (kind === 'hello') {
-          greeted[nick] = true;      // they opened; no need for us to greet them
-          record(nick, version);
-          if (!ignored(nick)) sendCaps(from, 'ack');   // reply to the exact JID we were given
-        } else if (kind === 'ack') {
-          record(nick, version);
-        }
+        stats.last = { nick: nick, kind: kind, type: type, v: version, at: new Date().toISOString() };
+        var step = capsHandshakeStep(acked, { type: type, kind: kind, nick: nick, ignored: ignored(nick) }, ACK_LIMIT);
+        if (!step.record) { stats.dropped = (stats.dropped || 0) + 1; return; }
+        if (kind === 'hello') greeted[nick] = true;   // they opened; no need for us to greet them
+        record(nick, version);
+        if (step.ack) sendCaps(from, 'ack');          // reply to the exact JID we were given
       }
 
       // Strophe removes a handler that returns anything falsy, so this must
@@ -1797,6 +1838,22 @@ function injectCaps() {
     .catch(e => console.error('[caps] inject failed:', e.message));
 }
 
+// Once the chat UI is up, Candy is loaded and the ignore filter should be in
+// place within moments. If it is not, every message from an ignored user would
+// show, so retry for a while and then say so in page-errors.log.
+async function ensureIgnoreInPage(gen) {
+  let state = 'not run';
+  for (let i = 0; i < 20; i++) {
+    if (gen !== pageLoadGen || !win || win.isDestroyed()) return;
+    state = await injectIgnore().catch(e => 'inject failed: ' + e.message);
+    if (state === 'active') return;
+    await new Promise(r => setTimeout(r, 500));
+  }
+  if (gen !== pageLoadGen) return;
+  console.warn('[ignore] not active in the page:', state);
+  appendErrorLog({ what: 'ignore list not active in the page; ignored users are not hidden', error: String(state) });
+}
+
 // LitChat's own ignore, replacing Candy's native one. Native ignore stores
 // room-occupant JIDs (room@conference/Nick) in a per-session server privacy
 // list and Candy never filters client-side, so it only held in the room where
@@ -1807,228 +1864,269 @@ function injectCaps() {
 // so the UI users already know keeps working.
 // NOTE: injected template — keep it free of backslashes and regex literals.
 function injectIgnore() {
-  win.webContents.executeJavaScript(`
-    (function() {
-      if (window._litIgnoreActive) return;
-      if (typeof Candy === 'undefined' || !window.jQuery || !window.litChat) return;
-      window._litIgnoreActive = true;
-      var jq = window.jQuery;
-      var names = new Set();   // lowercased nicks
+  return win.webContents.executeJavaScript(`
+    (function(initial) {
+      if (window._litIgnoreActive) return 'active';
+      // The bridge only exists on the chat host; the login pages never get one.
+      if (!window.litChat) return 'no-bridge';
+      // The list comes with the script, so it is in force from the first hook
+      // on. A change made before install lands here too (pushIgnoreListToPage).
+      window._litIgnorePending = initial;
+      if (!window._litIgnoreWaiting) {
+        // Candy and jQuery load a little after did-finish-load: wait for them,
+        // so the hooks are in place before Candy shows its first message. An
+        // install that throws is undone and tried again a little later.
+        var tries = 0;
+        window._litIgnoreWaiting = true;
+        (function attempt() {
+          if (typeof Candy !== 'undefined' && window.jQuery) {
+            try {
+              install();
+              window._litIgnoreActive = true;
+              window._litIgnoreError = null;
+              window._litIgnoreWaiting = false;
+              return;
+            } catch (e) {
+              try { window.jQuery(Candy).off('.litignore'); } catch (e2) {}
+              window._litIgnore = undefined;
+              window._litIgnoreError = String(e && e.message || e);
+            }
+          }
+          if (++tries < 1200) setTimeout(attempt, window._litIgnoreError ? 1000 : 100);
+          else window._litIgnoreWaiting = false;
+        })();
+      }
+      if (window._litIgnoreActive) return 'active';
+      return window._litIgnoreError ? 'error: ' + window._litIgnoreError : 'waiting';
 
-      function norm(s) { return String(s == null ? '' : s).trim().toLowerCase(); }
-      function has(nick) { var n = norm(nick); return !!n && names.has(n); }
-      function resourceOf(jid) { try { return Strophe.getResourceFromJid(jid) || ''; } catch (e) { return ''; } }
+      function install() {
+        var jq = window.jQuery;
+        var names = new Set();   // lowercased nicks
 
-      var style = document.createElement('style');
-      // Second rule: the site gives the roster name a fixed 110px and floats the
-      // 19px icons right, so a third icon (ignore, next to a moderator/owner star
-      // and the menu arrow) wraps onto the next line whenever the row is a little
-      // narrower, e.g. once the roster has a scrollbar. Size the name to what is
-      // left after three icons instead.
-      style.textContent = 'ul.message-pane > li.lit-ignored { display: none !important; }' +
-        ' #candy .roster-pane .user.status-ignored .label { width: calc(100% - 60px) !important; text-overflow: ellipsis; }';
-      document.head.appendChild(style);
+        function norm(s) { return String(s == null ? '' : s).trim().toLowerCase(); }
+        function has(nick) { var n = norm(nick); return !!n && names.has(n); }
+        function resourceOf(jid) { try { return Strophe.getResourceFromJid(jid) || ''; } catch (e) { return ''; } }
 
-      // ── Enforcement: Candy's own hooks (a false return is honoured) ─────────
-      // Suppressing here also skips unread counters and the site's notification
-      // plugin, which both run after this hook.
-      jq(Candy).on('candy:view.message.before-show.litignore', function(e, a) {
-        if (a && has(a.name)) return false;
-      });
-      // An incoming private message from an ignored nick must not open/flash a tab.
-      jq(Candy).on('candy:view.private-room.before-open.litignore', function(e, a) {
-        if (a && has(a.roomName)) return false;
-      });
-      // Stamp the (uncropped) sender nick on every message rendered from now on,
-      // so sweep() can match exactly instead of by the cropped display name.
-      jq(Candy).on('candy:view.message.before-render.litignore', function(e, a) {
-        if (a && typeof a.template === 'string' && a.template.indexOf('data-lit-nick') === -1) {
-          a.template = a.template.replace('<li', '<li data-lit-nick="{{name}}"');
+        var style = document.getElementById('lit-ignore-style') || document.createElement('style');
+        style.id = 'lit-ignore-style';
+        // Second rule: the site gives the roster name a fixed 110px and floats the
+        // 19px icons right, so a third icon (ignore, next to a moderator/owner star
+        // and the menu arrow) wraps onto the next line whenever the row is a little
+        // narrower, e.g. once the roster has a scrollbar. Size the name to what is
+        // left after three icons instead.
+        // The history block injectDMHistory adds to a private tab is one <li>
+        // holding a list of its own; its entries are hidden the same way.
+        style.textContent = 'ul.message-pane > li.lit-ignored, .lit-dm-history li.lit-ignored { display: none !important; }' +
+          ' #candy .roster-pane .user.status-ignored .label { width: calc(100% - 60px) !important; text-overflow: ellipsis; }';
+        document.head.appendChild(style);
+
+        // ── Enforcement: Candy's own hooks (a false return is honoured) ─────────
+        // Suppressing here also skips unread counters and the site's notification
+        // plugin, which both run after this hook.
+        jq(Candy).on('candy:view.message.before-show.litignore', function(e, a) {
+          if (a && has(a.name)) return false;
+        });
+        // An incoming private message from an ignored nick must not open/flash a tab.
+        jq(Candy).on('candy:view.private-room.before-open.litignore', function(e, a) {
+          if (a && has(a.roomName)) return false;
+        });
+        // Stamp the (uncropped) sender nick on every message rendered from now on,
+        // so sweep() can match exactly instead of by the cropped display name.
+        jq(Candy).on('candy:view.message.before-render.litignore', function(e, a) {
+          if (a && typeof a.template === 'string' && a.template.indexOf('data-lit-nick') === -1) {
+            a.template = a.template.replace('<li', '<li data-lit-nick="{{name}}"');
+          }
+        });
+
+        // ── Already-rendered messages (room history that arrived before this
+        // script, or messages from someone who is ignored only now) ─────────────
+        function cropNick(n) {
+          try { return Candy.Util.crop(n, Candy.View.getOptions().crop.message.nickname); } catch (e) { return n; }
         }
-      });
-
-      // ── Already-rendered messages (room history that arrived before this
-      // script, or messages from someone who is ignored only now) ─────────────
-      function cropNick(n) {
-        try { return Candy.Util.crop(n, Candy.View.getOptions().crop.message.nickname); } catch (e) { return n; }
-      }
-      function sweep() {
-        var cropped = new Set();
-        names.forEach(function(n) { cropped.add(norm(cropNick(n))); });
-        document.querySelectorAll('ul.message-pane > li').forEach(function(li) {
-          if (li.hasAttribute('data-lit-owned')) return;
-          var hit, nick = li.getAttribute('data-lit-nick');
-          if (nick !== null) {
-            hit = has(nick);
-          } else {
-            var label = li.querySelector(':scope > div > a.label');
-            hit = !!label && cropped.has(norm(label.textContent));
-          }
-          li.classList.toggle('lit-ignored', hit);
-        });
-      }
-
-      // ── Roster: ignore icon for that nick in every room ─────────────────────
-      function markRosterUser(el) {
-        var ig = has(el.getAttribute('data-nick'));
-        if (ig) el.classList.add('status-ignored');
-        else if (el._litIgnored) el.classList.remove('status-ignored');
-        el._litIgnored = ig;
-      }
-      function syncRoster() {
-        document.querySelectorAll('.roster-pane .user[data-nick]').forEach(markRosterUser);
-      }
-      jq(Candy).on('candy:view.roster.after-update.litignore', function(e, a) {
-        var el = a && a.element && a.element[0];
-        if (el && el.getAttribute) markRosterUser(el);
-      });
-
-      // ── Roster popup menu: Ignore / Unignore drive LitChat's list ───────────
-      function info(text) {
-        try {
-          var cur = Candy.View.getCurrent().roomJid;
-          if (cur) Candy.View.Pane.Chat.infoMessage(cur, 'Ignore:', text);
-        } catch (e) {}
-      }
-      function change(nick, add) {
-        var p = add ? window.litChat.ignoreUser(nick) : window.litChat.unignoreUser(nick);
-        Promise.resolve(p).then(function(changed) {
-          if (!changed) return;
-          info(add
-            ? 'You are now ignoring ' + nick + ' in all rooms and private messages.'
-            : 'You are no longer ignoring ' + nick + '.');
-        }).catch(function() {});
-      }
-      jq(Candy).on('candy:view.roster.context-menu.litignore', function(e, a) {
-        var ml = a && a.menulinks;
-        if (!ml) return;
-        function notMe(user, me) { return me.getNick() !== user.getNick(); }
-        ml.ignore = jq.extend({ 'class': 'ignore', label: jq.i18n._('ignoreActionLabel') }, ml.ignore, {
-          requiredPermission: function(user, me) { return notMe(user, me) && !has(user.getNick()); },
-          callback: function(ev, roomJid, user) { change(user.getNick(), true); }
-        });
-        ml.unignore = jq.extend({ 'class': 'unignore', label: jq.i18n._('unignoreActionLabel') }, ml.unignore, {
-          requiredPermission: function(user, me) { return notMe(user, me) && has(user.getNick()); },
-          callback: function(ev, roomJid, user) { change(user.getNick(), false); }
-        });
-        if (ml['private'] && typeof ml['private'].requiredPermission === 'function') {
-          var origPriv = ml['private'].requiredPermission;
-          ml['private'].requiredPermission = function(user, me, elem) {
-            return !has(user.getNick()) && origPriv(user, me, elem);
-          };
+        function sweep() {
+          var cropped = new Set();
+          names.forEach(function(n) { cropped.add(norm(cropNick(n))); });
+          document.querySelectorAll('ul.message-pane > li').forEach(function(li) {
+            if (li.hasAttribute('data-lit-owned')) return;
+            var hit, nick = li.getAttribute('data-lit-nick');
+            if (nick !== null) {
+              hit = has(nick);
+            } else {
+              var label = li.querySelector(':scope > div > a.label');
+              hit = !!label && cropped.has(norm(label.textContent));
+            }
+            li.classList.toggle('lit-ignored', hit);
+          });
+          // DM history entries carry the sender's nick (see logSenderNick); the
+          // user's own entries carry none and stay.
+          document.querySelectorAll('.lit-dm-history li[data-lit-nick]').forEach(function(li) {
+            li.classList.toggle('lit-ignored', has(li.getAttribute('data-lit-nick')));
+          });
+          // Lets the history block recount what it shows.
+          try { document.dispatchEvent(new CustomEvent('lit-ignore-changed')); } catch (e) {}
         }
-      });
 
-      // ── Candy's native (room-scoped) privacy list ───────────────────────────
-      // Read with real result/error callbacks — Candy's own calls have none.
-      var PRIVACY = 'jabber:iq:privacy';
-      function getNative(cb) {
-        var c = Candy.Core.getConnection();
-        if (!c || !c.connected) return cb(null);
-        // Own watchdog: right after a (re)connect Strophe can report connected
-        // while the BOSH session is still stalled; an IQ sent then gets neither
-        // a reply nor Strophe's own timeout callback.
-        var done = false;
-        function finish(v) { if (done) return; done = true; clearTimeout(timer); cb(v); }
-        var timer = setTimeout(function() { finish(null); }, 15000);
-        try {
-          c.sendIQ(
-            $iq({ type: 'get' }).c('query', { xmlns: PRIVACY }).c('list', { name: 'ignore' }).tree(),
-            function(res) {
-              var vals = [];
-              jq(res).find('item').each(function() {
-                var it = jq(this);
-                if (it.attr('action') === 'deny' && it.attr('type') === 'jid' && it.attr('value')) vals.push(it.attr('value'));
-              });
-              finish(vals);
-            },
-            function() { finish(null); }
-          );
-        } catch (e) { finish(null); }
-      }
-      // Existing native ignores carry over once (main keeps the "imported" flag).
-      // Retried until the session is really up; it can take a minute to reconnect.
-      function importNative(attempt) {
-        attempt = attempt || 1;
-        window._litIgnore.nativeImport = 'pending (attempt ' + attempt + ')';
-        getNative(function(vals) {
-          window._litIgnore.nativeImport = vals ? 'fetched ' + vals.length : 'fetch failed (attempt ' + attempt + ')';
-          if (!vals) {
-            if (attempt < 12) setTimeout(function() { importNative(attempt + 1); }, 20000);
-            return;
-          }
-          var nicks = vals.map(resourceOf).filter(Boolean);
-          window.litChat.importNativeIgnores(nicks);
+        // ── Roster: ignore icon for that nick in every room ─────────────────────
+        function markRosterUser(el) {
+          var ig = has(el.getAttribute('data-nick'));
+          if (ig) el.classList.add('status-ignored');
+          else if (el._litIgnored) el.classList.remove('status-ignored');
+          el._litIgnored = ig;
+        }
+        function syncRoster() {
+          document.querySelectorAll('.roster-pane .user[data-nick]').forEach(markRosterUser);
+        }
+        jq(Candy).on('candy:view.roster.after-update.litignore', function(e, a) {
+          var el = a && a.element && a.element[0];
+          if (el && el.getAttribute) markRosterUser(el);
         });
-      }
-      // Unignoring in LitChat must also drop native entries for that nick, or the
-      // server would keep blocking them in the one room where they were ignored.
-      // Built from a fresh, successful GET (never from Candy's in-memory copy,
-      // which is empty early in a session) and with all nicks in one write.
-      // Removals run one at a time: each reads the whole server list and writes it
-      // back, so a second unignore whose read came before the first one's write
-      // put the first nick back on the list.
-      var nativeQueue = Promise.resolve();
-      function removeNative(nicks) {
-        nativeQueue = nativeQueue.then(function() {
-          return new Promise(function(done) { removeNativeNow(nicks, done); });
-        });
-      }
-      function removeNativeNow(nicks, done) {
-        var gone = new Set(nicks.map(norm));
-        getNative(function(vals) {
-          if (!vals) return done();
-          var keep = vals.filter(function(v) { return !gone.has(norm(resourceOf(v))); });
-          if (keep.length === vals.length) return done();
-          var iq = $iq({ type: 'set' }).c('query', { xmlns: PRIVACY }).c('list', { name: 'ignore' });
-          if (keep.length) {
-            keep.forEach(function(v, i) {
-              iq.c('item', { type: 'jid', value: v, action: 'deny', order: String(i) }).c('message').up().up();
-            });
-          } else {
-            iq.c('item', { action: 'allow', order: '0' }).up();
-          }
-          // Same watchdog as getNative: a stalled session may call neither callback,
-          // which would hold up every later removal.
-          var finished = false;
-          var timer = setTimeout(finish, 15000);
-          function finish() { if (finished) return; finished = true; clearTimeout(timer); done(); }
+
+        // ── Roster popup menu: Ignore / Unignore drive LitChat's list ───────────
+        function info(text) {
           try {
-            Candy.Core.getConnection().sendIQ(iq.tree(), function() {
-              try {
-                var mem = Candy.Core.getUser().getPrivacyList('ignore');
-                for (var i = mem.length - 1; i >= 0; i--) {
-                  if (gone.has(norm(resourceOf(mem[i])))) mem.splice(i, 1);
-                }
-              } catch (e) {}
-              finish();
-            }, function() {
-              console.warn('[lit-ignore] could not update the native privacy list');
-              finish();
-            }, 10000);
-          } catch (e) { finish(); }
-        });
-      }
-
-      window._litIgnore = {
-        has: has,
-        set: function(list) {
-          var next = new Set((list || []).map(norm).filter(Boolean));
-          var removed = [];
-          names.forEach(function(n) { if (!next.has(n)) removed.push(n); });
-          names = next;
-          sweep();
-          syncRoster();
-          if (removed.length) removeNative(removed);
+            var cur = Candy.View.getCurrent().roomJid;
+            if (cur) Candy.View.Pane.Chat.infoMessage(cur, 'Ignore:', text);
+          } catch (e) {}
         }
-      };
+        function change(nick, add) {
+          var p = add ? window.litChat.ignoreUser(nick) : window.litChat.unignoreUser(nick);
+          Promise.resolve(p).then(function(changed) {
+            if (!changed) return;
+            info(add
+              ? 'You are now ignoring ' + nick + ' in all rooms and private messages.'
+              : 'You are no longer ignoring ' + nick + '.');
+          }).catch(function() {});
+        }
+        jq(Candy).on('candy:view.roster.context-menu.litignore', function(e, a) {
+          var ml = a && a.menulinks;
+          if (!ml) return;
+          function notMe(user, me) { return me.getNick() !== user.getNick(); }
+          ml.ignore = jq.extend({ 'class': 'ignore', label: jq.i18n._('ignoreActionLabel') }, ml.ignore, {
+            requiredPermission: function(user, me) { return notMe(user, me) && !has(user.getNick()); },
+            callback: function(ev, roomJid, user) { change(user.getNick(), true); }
+          });
+          ml.unignore = jq.extend({ 'class': 'unignore', label: jq.i18n._('unignoreActionLabel') }, ml.unignore, {
+            requiredPermission: function(user, me) { return notMe(user, me) && has(user.getNick()); },
+            callback: function(ev, roomJid, user) { change(user.getNick(), false); }
+          });
+          if (ml['private'] && typeof ml['private'].requiredPermission === 'function') {
+            var origPriv = ml['private'].requiredPermission;
+            ml['private'].requiredPermission = function(user, me, elem) {
+              return !has(user.getNick()) && origPriv(user, me, elem);
+            };
+          }
+        });
 
-      window.litChat.getIgnoreList().then(function(list) {
-        window._litIgnore.set(list);
-        importNative();
-      }).catch(function() {});
-    })();
-  `).catch(() => {});
+        // ── Candy's native (room-scoped) privacy list ───────────────────────────
+        // Read with real result/error callbacks — Candy's own calls have none.
+        var PRIVACY = 'jabber:iq:privacy';
+        function getNative(cb) {
+          var c = Candy.Core.getConnection();
+          if (!c || !c.connected) return cb(null);
+          // Own watchdog: right after a (re)connect Strophe can report connected
+          // while the BOSH session is still stalled; an IQ sent then gets neither
+          // a reply nor Strophe's own timeout callback.
+          var done = false;
+          function finish(v) { if (done) return; done = true; clearTimeout(timer); cb(v); }
+          var timer = setTimeout(function() { finish(null); }, 15000);
+          try {
+            c.sendIQ(
+              $iq({ type: 'get' }).c('query', { xmlns: PRIVACY }).c('list', { name: 'ignore' }).tree(),
+              function(res) {
+                var vals = [];
+                jq(res).find('item').each(function() {
+                  var it = jq(this);
+                  if (it.attr('action') === 'deny' && it.attr('type') === 'jid' && it.attr('value')) vals.push(it.attr('value'));
+                });
+                finish(vals);
+              },
+              function() { finish(null); }
+            );
+          } catch (e) { finish(null); }
+        }
+        // Existing native ignores carry over once (main keeps the "imported" flag).
+        // Retried until the session is really up; it can take a minute to reconnect.
+        function importNative(attempt) {
+          attempt = attempt || 1;
+          window._litIgnore.nativeImport = 'pending (attempt ' + attempt + ')';
+          getNative(function(vals) {
+            window._litIgnore.nativeImport = vals ? 'fetched ' + vals.length : 'fetch failed (attempt ' + attempt + ')';
+            if (!vals) {
+              if (attempt < 12) setTimeout(function() { importNative(attempt + 1); }, 20000);
+              return;
+            }
+            var nicks = vals.map(resourceOf).filter(Boolean);
+            window.litChat.importNativeIgnores(nicks);
+          });
+        }
+        // Unignoring in LitChat must also drop native entries for that nick, or the
+        // server would keep blocking them in the one room where they were ignored.
+        // Built from a fresh, successful GET (never from Candy's in-memory copy,
+        // which is empty early in a session) and with all nicks in one write.
+        // Removals run one at a time: each reads the whole server list and writes it
+        // back, so a second unignore whose read came before the first one's write
+        // put the first nick back on the list.
+        var nativeQueue = Promise.resolve();
+        function removeNative(nicks) {
+          nativeQueue = nativeQueue.then(function() {
+            return new Promise(function(done) { removeNativeNow(nicks, done); });
+          });
+        }
+        function removeNativeNow(nicks, done) {
+          var gone = new Set(nicks.map(norm));
+          getNative(function(vals) {
+            if (!vals) return done();
+            var keep = vals.filter(function(v) { return !gone.has(norm(resourceOf(v))); });
+            if (keep.length === vals.length) return done();
+            var iq = $iq({ type: 'set' }).c('query', { xmlns: PRIVACY }).c('list', { name: 'ignore' });
+            if (keep.length) {
+              keep.forEach(function(v, i) {
+                iq.c('item', { type: 'jid', value: v, action: 'deny', order: String(i) }).c('message').up().up();
+              });
+            } else {
+              iq.c('item', { action: 'allow', order: '0' }).up();
+            }
+            // Same watchdog as getNative: a stalled session may call neither callback,
+            // which would hold up every later removal.
+            var finished = false;
+            var timer = setTimeout(finish, 15000);
+            function finish() { if (finished) return; finished = true; clearTimeout(timer); done(); }
+            try {
+              Candy.Core.getConnection().sendIQ(iq.tree(), function() {
+                try {
+                  var mem = Candy.Core.getUser().getPrivacyList('ignore');
+                  for (var i = mem.length - 1; i >= 0; i--) {
+                    if (gone.has(norm(resourceOf(mem[i])))) mem.splice(i, 1);
+                  }
+                } catch (e) {}
+                finish();
+              }, function() {
+                console.warn('[lit-ignore] could not update the native privacy list');
+                finish();
+              }, 10000);
+            } catch (e) { finish(); }
+          });
+        }
+
+        window._litIgnore = {
+          has: has,
+          set: function(list) {
+            var next = new Set((list || []).map(norm).filter(Boolean));
+            var removed = [];
+            names.forEach(function(n) { if (!next.has(n)) removed.push(n); });
+            names = next;
+            sweep();
+            syncRoster();
+            if (removed.length) removeNative(removed);
+          }
+        };
+
+        window._litIgnore.set(window._litIgnorePending);
+        // Only the one-time carry-over of native ignores; never worth undoing the filter for.
+        try { importNative(); } catch (e) {}
+      }
+    })(${JSON.stringify([...ignoreList.values()])});
+  `);
 }
 
 // A private chat tab reads "@Nick"; add the room the PM came through, taken from
@@ -2100,7 +2198,31 @@ function injectDMHistory() {
                d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
       }
 
-      function buildHistory(messages, myNick) {
+      ${logSenderNick.toString()}
+      function isIgnoredNick(nick) {
+        try { return !!nick && !!(window._litIgnore && window._litIgnore.has(nick)); } catch (e) { return false; }
+      }
+      function historyLabel(n) {
+        return '▸ ' + n + ' previous message' + (n !== 1 ? 's' : '');
+      }
+      // Entries from someone on the ignore list are hidden, like their live
+      // messages; the ignore script's sweep() keeps that up to date when the
+      // list changes, and this recounts each block afterwards. A block with
+      // nothing left to show is hidden as a whole.
+      function refreshHistoryCounts() {
+        document.querySelectorAll('.lit-dm-history').forEach(function(block) {
+          var shown = block.querySelectorAll('details > ul > li:not(.lit-ignored)').length;
+          var label = block.querySelector('.lit-dm-count');
+          if (label) label.textContent = historyLabel(shown);
+          block.style.display = shown ? '' : 'none';
+        });
+      }
+      document.addEventListener('lit-ignore-changed', refreshHistoryCounts);
+
+      // autoload: whether direct images from other hosts may load by themselves
+      // in this chat (see mayAutoload in injectImageSharing).
+      function buildHistory(messages, myNick, autoload, peer) {
+        var shown = 0;
         var items = messages.map(function(m) {
           function nickOf(jid) { var s=jid.indexOf('/'); return s!==-1?jid.slice(s+1):jid.split('@')[0]; }
           var sender = m.direction === 'sent'
@@ -2158,13 +2280,27 @@ function injectDMHistory() {
               // link stays (see populatePaneInner).
               if (photo && (photo.kind === 'image' || photo.kind === 'native')) {
                 var curl = escHtml(photo.url);
-                body += '<a href="' + curl + '" target="_blank" style="display:block;width:fit-content">' +
-                        '<img src="' + curl + '" loading="lazy" decoding="async" data-lit-inline-url="1" ' +
-                        'style="' + IMG_S + '" title="Click to view image"></a>';
+                if (autoload || /^https:\\/\\/picpub\\.art\\//i.test(photo.url)) {
+                  body += inlineImgHtml(curl);
+                } else {
+                  var chost = photo.url;
+                  try { chost = new URL(photo.url).hostname; } catch (e) {}
+                  body += '<span class="lit-deferred" role="button" tabindex="0" data-lit-defer-url="' + curl + '" ' +
+                          'data-lit-defer-peer="' + escHtml(peer) + '" ' +
+                          'title="Not loaded automatically: loading it tells ' + escHtml(chost) + ' your IP address." ' +
+                          'style="display:block;width:fit-content;margin:4px 0;padding:3px 9px;border-radius:5px;' +
+                          'background:rgba(124,92,191,0.16);color:#a99be0;font-size:12px;cursor:pointer;user-select:none">' +
+                          '\\u{1F5BC} Load image from ' + escHtml(chost) + '</span>';
+                }
               }
             }
           }
-          return '<li style="padding:3px 8px;border-bottom:1px solid rgba(255,255,255,0.04);list-style:none">' +
+          var senderKey = logSenderNick(m);
+          var hidden = isIgnoredNick(senderKey);
+          if (!hidden) shown++;
+          return '<li style="padding:3px 8px;border-bottom:1px solid rgba(255,255,255,0.04);list-style:none"' +
+            (senderKey ? ' data-lit-nick="' + escHtml(senderKey) + '"' : '') +
+            (hidden ? ' class="lit-ignored"' : '') + '>' +
             '<small style="color:#4a4870;margin-right:6px">' + escHtml(fmtTs(m.ts)) + '</small>' +
             '<span style="color:#818cf8;font-weight:600;margin-right:6px">' + escHtml(sender) + '</span>' +
             '<span style="color:#cccaee">' + body + '</span>' +
@@ -2174,17 +2310,36 @@ function injectDMHistory() {
         // live-message enhancer (injectImageSharing) skips anything carrying it —
         // without that it treated the whole history as ONE message, appended the
         // oldest photo's thumbnail at the bottom and hid every in-place image.
-        return '<li style="list-style:none;padding:0;margin:0" class="lit-dm-history" data-lit-owned="history">' +
+        return '<li style="list-style:none;padding:0;margin:0' + (shown ? '' : ';display:none') + '" class="lit-dm-history" data-lit-owned="history">' +
           '<details open>' +
           '<summary style="cursor:pointer;padding:6px 8px;color:#4a4870;font-size:11px;' +
             'background:rgba(0,0,0,0.25);letter-spacing:0.05em;user-select:none">' +
-            '▸ ' + messages.length + ' previous message' + (messages.length !== 1 ? 's' : '') +
+            '<span class="lit-dm-count">' + historyLabel(shown) + '</span>' +
           '</summary>' +
           '<ul style="margin:0;padding:0;background:rgba(0,0,0,0.15)">' +
             items.join('') +
           '</ul>' +
           '</details>' +
           '</li>';
+      }
+
+      function inlineImgHtml(curl) {
+        return '<a href="' + curl + '" target="_blank" style="display:block;width:fit-content">' +
+               '<img src="' + curl + '" loading="lazy" decoding="async" data-lit-inline-url="1" ' +
+               'style="max-width:280px;max-height:280px;object-fit:contain;border-radius:6px;display:block;margin:4px 0;cursor:pointer" ' +
+               'title="Click to view image"></a>';
+      }
+      // Inline direct-image URLs: once the image is showing, hide the raw URL
+      // link in that same message; a dead image degrades back to just the link.
+      function wireInlineImg(img) {
+        var wrap = img.closest('a'), li = img.closest('li'), src = img.getAttribute('src');
+        img.addEventListener('load', function() {
+          li.querySelectorAll('a').forEach(function(a) {
+            if (a === wrap || a.querySelector('img,video')) return;
+            if ((a.getAttribute('href') || '').indexOf(src) === 0) a.style.display = 'none';
+          });
+        }, { once: true });
+        img.addEventListener('error', function() { wrap.remove(); }, { once: true });
       }
 
       async function populatePane(pane) {
@@ -2248,7 +2403,11 @@ function injectDMHistory() {
         });
         if (!messages.length) { pane._litHistoryDone = true; return; }
 
-        var html = buildHistory(messages, myNick);
+        // Asked after dmHistory, which has just noted whether the user wrote in it.
+        var peer = username.trim().toLowerCase();
+        var autoload = window.litChat.mayAutoload
+          ? await window.litChat.mayAutoload(peer).catch(function() { return false; }) : false;
+        var html = buildHistory(messages, myNick, autoload, peer);
         msgPane.insertAdjacentHTML('afterbegin', html);
         pane._litHistoryDone = true;
         // A proxied thumbnail that fails to load (album expired since the last
@@ -2262,17 +2421,20 @@ function injectDMHistory() {
             wrap.replaceWith(ph);
           }, { once: true });
         });
-        // Inline direct-image URLs: once the image is showing, hide the raw URL
-        // link in that same message; a dead image degrades back to just the link.
-        msgPane.querySelectorAll('.lit-dm-history img[data-lit-inline-url]').forEach(function(img) {
-          var wrap = img.closest('a'), li = img.closest('li'), src = img.getAttribute('src');
-          img.addEventListener('load', function() {
-            li.querySelectorAll('a').forEach(function(a) {
-              if (a === wrap || a.querySelector('img,video')) return;
-              if ((a.getAttribute('href') || '').indexOf(src) === 0) a.style.display = 'none';
-            });
-          }, { once: true });
-          img.addEventListener('error', function() { wrap.remove(); }, { once: true });
+        msgPane.querySelectorAll('.lit-dm-history img[data-lit-inline-url]').forEach(wireInlineImg);
+        // Held-back images load on a click, or when the main process allows it
+        // (window._litAutoloadAllowed in injectImageSharing).
+        msgPane.querySelectorAll('.lit-dm-history .lit-deferred[data-lit-defer-url]').forEach(function(ph) {
+          ph._litLoad = function() {
+            if (!ph.isConnected) return;
+            var tmp = document.createElement('div');
+            tmp.innerHTML = inlineImgHtml(escHtml(ph.dataset.litDeferUrl));
+            var a = tmp.firstChild;
+            ph.replaceWith(a);
+            wireInlineImg(a.querySelector('img'));
+          };
+          ph.addEventListener('click', function(e) { e.preventDefault(); e.stopPropagation(); ph._litLoad(); });
+          ph.addEventListener('keydown', function(e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ph._litLoad(); } });
         });
         // Scroll the containing pane to the bottom so live messages are visible
         var scroller = msgPane.closest('.message-pane-wrapper') || msgPane.parentElement;
@@ -3767,6 +3929,9 @@ function openLinkWindow(url) {
   if (protocol !== 'http:' && protocol !== 'https:') { console.warn('[links] not opening', url.slice(0, 100)); return; }
   if (linkWindows.size >= MAX_LINK_WINDOWS) { console.warn('[links] too many link windows open'); return; }
   const title = new URL(url).hostname;
+  // literotica.com keeps the chat's session (already logged in); any other site
+  // gets an in-memory session of its own (see link-session.js).
+  const kind = linkSessionKind(url);
   const w = new BrowserWindow({
     width: 900,
     height: 700,
@@ -3776,13 +3941,27 @@ function openLinkWindow(url) {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      partition: PARTITION, // same session = already logged in
+      ...(kind === 'chat' ? { partition: PARTITION } : { session: outsideLinkSession() }),
     },
   });
   linkWindows.add(w);
   w.on('closed', () => linkWindows.delete(w));
   w.loadURL(url).catch(() => {});   // failed loads and downloads show in the window itself
   wireLinkContents(w.webContents, w);
+  // A page never takes its window to the other kind of site, by a link, a script
+  // or a server redirect: that address opens in a new window with the right
+  // session, and a window that never showed a page of its own (a redirecting
+  // short link, say) closes.
+  let shownPage = false;
+  w.webContents.on('did-navigate', () => { shownPage = true; });
+  const keepSession = (e, navUrl, isMainFrame) => {
+    if (isMainFrame === false || !leavesSession(kind, navUrl)) return;
+    e.preventDefault();
+    openLinkWindow(navUrl);
+    if (!shownPage && !w.isDestroyed()) w.close();
+  };
+  w.webContents.on('will-redirect', (e, navUrl, _inPlace, isMainFrame) => keepSession(e, e.url || navUrl, e.isMainFrame ?? isMainFrame));
+  w.webContents.on('will-navigate', (e, navUrl) => keepSession(e, e.url || navUrl, true));
   w.webContents.on('will-navigate', (_e, navUrl) => {
     // Allow navigation within the child window (browsing around the site)
     // Update the title as the user navigates
@@ -3790,6 +3969,21 @@ function openLinkWindow(url) {
       try { w.setTitle(new URL(w.webContents.getURL()).hostname); } catch { /* ignore */ }
     });
   });
+}
+
+// The session for link windows outside literotica.com, set up on first use. In
+// memory only, with nothing granted beyond what any page may have, and a plain
+// Chrome user agent: Electron's default names the app to every site opened.
+let _outsideLinkSession = null;
+function outsideLinkSession() {
+  if (_outsideLinkSession) return _outsideLinkSession;
+  const sess = session.fromPartition(OUTSIDE_PARTITION);
+  const allowed = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock']);
+  sess.setPermissionRequestHandler((_wc, permission, callback) => callback(allowed.has(permission)));
+  sess.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
+  sess.setUserAgent(PREVIEW_USER_AGENT);
+  _outsideLinkSession = sess;
+  return sess;
 }
 
 // Right-click menu and popup handling for a page browsed like a link window: the link
@@ -3806,7 +4000,7 @@ function wireLinkContents(wc, hostWin) {
       template.push(
         { label: 'Open Link in New Window', click: () => openLinkWindow(params.linkURL) },
         { label: 'Open Link in Browser', click: () => openExternalSafe(params.linkURL) },
-        { label: 'Copy Link Address', click: () => clipboard.writeText(params.linkURL) },
+        { label: 'Copy Link Address', click: () => copyTextSafely(clipboard, params.linkURL) },
       );
     } else {
       // A selected address that isn't a link: profile bios show URLs as plain text,
@@ -3823,7 +4017,7 @@ function wireLinkContents(wc, hostWin) {
       sep();
       template.push(
         { label: 'Copy Image', click: () => wc.copyImageAt(params.x, params.y) },
-        { label: 'Copy Image Address', click: () => clipboard.writeText(params.srcURL) },
+        { label: 'Copy Image Address', click: () => copyTextSafely(clipboard, params.srcURL) },
         { label: 'Save Image As…', click: () => wc.downloadURL(params.srcURL) },
       );
     }
@@ -3917,7 +4111,6 @@ function openStoriesWindow(opts = {}) {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
       webviewTag: true,
       preload: path.join(__dirname, 'stories-preload.js'),
     },
@@ -3942,10 +4135,9 @@ function openStoriesWindow(opts = {}) {
     });
   });
   // The Stories page itself never navigates; links in it open as link windows.
-  wc.on('will-navigate', (e, u) => { e.preventDefault(); openLinkWindow(u); });
-  wc.setWindowOpenHandler(({ url: u }) => { openLinkWindow(u); return { action: 'deny' }; });
+  guardLocalWindow(wc, { file: 'stories.html', openLink: openLinkWindow, webviews: true });
   wc.on('context-menu', (_e, params) => {
-    const template = buildChatContextMenu(params, { copyText: (t) => clipboard.writeText(t) });
+    const template = buildChatContextMenu(params, { copyText: (t) => copyTextSafely(clipboard, t) });
     if (template.length) Menu.buildFromTemplate(template).popup({ window: storiesWin });
   });
   storiesWin.loadFile('stories.html', { query: {
@@ -3982,7 +4174,8 @@ ipcMain.on('ui:openStories', async () => {
   openStoriesWindow(stories.storyOptsForRoom(await activeRoomName(), loadRoomMap()));
 });
 
-ipcMain.handle('stories:search', async (_e, opts) => {
+ipcMain.handle('stories:search', async (e, opts) => {
+  if (!fromStoriesWindow(e)) return { error: 'not allowed from this page' };
   try {
     return stories.normalizeResponse(await storiesFetchJson(stories.buildSearchUrl(opts || {})));
   } catch (e) {
@@ -3991,7 +4184,8 @@ ipcMain.handle('stories:search', async (_e, opts) => {
 });
 
 let storyCategories = null; // fetched once per session
-ipcMain.handle('stories:categories', async () => {
+ipcMain.handle('stories:categories', async (e) => {
+  if (!fromStoriesWindow(e)) return [];
   if (storyCategories) return storyCategories;
   try {
     const json = await storiesFetchJson(stories.categoriesUrl());
@@ -4011,16 +4205,16 @@ function openRoomManager() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
       preload: path.join(__dirname, 'rooms-preload.js'),
     },
   });
+  guardLocalWindow(roomWin.webContents, { file: 'rooms.html' });
   roomWin.loadFile('rooms.html');
   roomWin.webContents.once('did-finish-load', () => injectDialogTheme(roomWin.webContents));
   roomWin.on('closed', () => { roomWin = null; });
 }
 
-ipcMain.handle('rooms:list', () => withRoomPanel(async () => {
+ipcMain.handle('rooms:list', (e) => fromRoomManager(e) ? withRoomPanel(async () => {
   try {
     // Open the room panel invisibly, read the list, close it again. If the
     // user has the native panel open themselves, read it and leave it alone.
@@ -4054,9 +4248,9 @@ ipcMain.handle('rooms:list', () => withRoomPanel(async () => {
       })
     `);
   } catch { return []; }
-}, []));
+}, []) : []);
 
-ipcMain.on('rooms:join',  (_e, jid) => { restoreMainWindow(); joinRoom(jid); });
+ipcMain.on('rooms:join',  (e, jid) => { if (!fromRoomManager(e)) return; restoreMainWindow(); joinRoom(jid); });
 ipcMain.on('ui:openRooms', () => openRoomManager());
 
 // Errors caught in the chat page (see injectStanzaGuard), appended to
@@ -4068,9 +4262,15 @@ const PAGE_ERRORS_FILE = path.join(PROFILE_DIR, 'page-errors.log');
 // of the repeats in between, and the writes are asynchronous and in order.
 const pageErrorsSeen = new Map();   // "what|error" → { last, repeats }
 let pageErrorWrites = Promise.resolve();
-ipcMain.on('page:error', (_e, info) => {
+// The page is remote content: reports are checked from the right page, bounded in
+// size and shape (page-input.js), and at most 30 a minute are written.
+const pageErrorRate = createRateLimiter(30, 60_000);
+ipcMain.on('page:error', (e, raw) => {
   try {
-    const key = `${info?.what}|${info?.error}`;
+    if (!fromChatPage(e)) return;
+    const info = sanitizePageError(raw);
+    if (!info) return;
+    const key = `${info.what}|${info.error}`;
     const now = Date.now();
     const seen = pageErrorsSeen.get(key);
     if (seen && now - seen.last < 60_000) { seen.repeats++; return; }
@@ -4078,6 +4278,7 @@ ipcMain.on('page:error', (_e, info) => {
     pageErrorsSeen.delete(key);
     pageErrorsSeen.set(key, { last: now, repeats: 0 });
     if (pageErrorsSeen.size > 200) pageErrorsSeen.delete(pageErrorsSeen.keys().next().value);
+    if (!pageErrorRate()) return;
     appendErrorLog({ ...info, ...(repeats ? { repeatsInLastMinute: repeats } : {}) });
   } catch { /* logging must never break the app */ }
 });
@@ -4101,7 +4302,7 @@ ipcMain.on('ui:openLitProfile', () => openLinkWindow('https://www.literotica.com
 ipcMain.handle('prefs:toggleAway', () => {
   if (!settings.prefs) settings.prefs = {};
   settings.prefs.away = !settings.prefs.away;
-  if (!settings.prefs.away) { awayRepliedTo.clear(); awayConversations.clear(); }
+  if (!settings.prefs.away) { awayLimits = createReplyLimits(); awayConversations.clear(); }
   saveSettings();
   createAppMenu();
   updateTray();
@@ -4125,9 +4326,14 @@ ipcMain.handle('caps:seen', (_e, nick, version) => {
 ipcMain.handle('caps:list', () => [...peerCaps.values()]);
 ipcMain.handle('caps:has', (_e, nick) => hasCap(peerCaps, nick));
 
-ipcMain.handle('status:getHidden', (_e, jid) => !!(settings.hideStatusRooms?.[jid]));
-ipcMain.handle('status:setHidden', (_e, jid, hidden) => {
+ipcMain.handle('status:getHidden', (e, jid) =>
+  fromChatPage(e) && isRoomJid(jid) && Object.hasOwn(settings.hideStatusRooms || {}, jid));
+// Stored in settings.json, so only room JIDs, and a bounded number of them.
+ipcMain.handle('status:setHidden', (e, jid, hidden) => {
+  if (!fromChatPage(e) || !isRoomJid(jid)) return false;
   if (!settings.hideStatusRooms) settings.hideStatusRooms = {};
+  const known = Object.hasOwn(settings.hideStatusRooms, jid);
+  if (hidden && !known && Object.keys(settings.hideStatusRooms).length >= MAX_HIDDEN_ROOMS) return false;
   if (hidden) settings.hideStatusRooms[jid] = true;
   else delete settings.hideStatusRooms[jid];
   saveSettings();
@@ -4141,13 +4347,13 @@ const PICPUB_LIVE_TTL_MS = 10 * 60 * 1000;
 const PICPUB_CHECK_BUDGET_MS = 3000;  // max total wait before history renders regardless
 
 // The log viewer's deletes (see rewriteLogs for why they run here).
-ipcMain.handle('logs:deleteMessages', (_e, sigs) => {
-  if (!Array.isArray(sigs)) return false;
-  const sigSet = new Set(sigs.filter(x => typeof x === 'string'));
-  rewriteLogs(m => !sigSet.has(msgSig(m)));
+ipcMain.handle('logs:deleteMessages', (e, sigs) => {
+  if (!fromLogViewer(e) || !Array.isArray(sigs)) return false;
+  deleteBySig(sigs);
   return true;
 });
-ipcMain.handle('logs:deleteGroup', (_e, username, room) => {
+ipcMain.handle('logs:deleteGroup', (e, username, room) => {
+  if (!fromLogViewer(e)) return false;
   if (typeof username !== 'string' || !username || (room !== null && typeof room !== 'string')) return false;
   const target = username.toLowerCase();
   rewriteLogs(m => {
@@ -4159,15 +4365,20 @@ ipcMain.handle('logs:deleteGroup', (_e, username, room) => {
 });
 
 // The IPC calls that hand out DM history or act on our PicPub albums answer only
-// the chat page itself (preload.js exposes them nowhere else either).
+// the chat page itself, in the main window (preload.js exposes them nowhere else
+// either), and only over https (see origins.js).
 function fromChatPage(e) {
-  try { return new URL(e.senderFrame.url).hostname === 'chat.literotica.com'; }
+  try { return !!win && e.sender === win.webContents && isChatUrl(e.senderFrame.url); }
   catch { return false; }
 }
 
 ipcMain.handle('logs:dmHistory', async (e, username) => {
   if (!fromChatPage(e)) return [];
+  await warmPeerIndex();
   const msgs = messagesWithPeer(username);
+  // The history is read anyway: it also tells whether the user ever wrote to them.
+  if (recordFromHistory(writtenTo, username, msgs, settings.prefs?.awayMessage || "I'm currently away."))
+    noteWrittenTo([peerKey(username)]);
   const now = Date.now() / 1000;
   const photoRe = /\u{1F4F7} View photo: https:\/\/picpub\.art\/v\/([a-f0-9]+)(?:\?[^#\s"'<>]*)?#(\w+(?:\.\w+)*)/u;
   // Copy before annotating: the log store hands out its cached objects.
@@ -4226,9 +4437,10 @@ ipcMain.handle('logs:dmHistory', async (e, username) => {
   return recent;
 });
 
-ipcMain.handle('rooms:getFavourites', () => settings.favourites ?? {});
+ipcMain.handle('rooms:getFavourites', (e) => fromRoomManager(e) ? (settings.favourites ?? {}) : {});
 
-ipcMain.handle('rooms:setFavourite', (_e, jid, name, val) => {
+ipcMain.handle('rooms:setFavourite', (e, jid, name, val) => {
+  if (!fromRoomManager(e)) return;
   if (!settings.favourites) settings.favourites = {};
   if (val) settings.favourites[jid] = {
     name,
@@ -4240,20 +4452,20 @@ ipcMain.handle('rooms:setFavourite', (_e, jid, name, val) => {
   saveSettings();
 });
 
-ipcMain.handle('rooms:setAutoJoin', (_e, jid, val) => {
-  if (!settings.favourites?.[jid]) return;
+ipcMain.handle('rooms:setAutoJoin', (e, jid, val) => {
+  if (!fromRoomManager(e) || !settings.favourites?.[jid]) return;
   settings.favourites[jid].autoJoin = val;
   saveSettings();
 });
 
-ipcMain.handle('rooms:setNotifyJoin', (_e, jid, val) => {
-  if (!settings.favourites?.[jid]) return;
+ipcMain.handle('rooms:setNotifyJoin', (e, jid, val) => {
+  if (!fromRoomManager(e) || !settings.favourites?.[jid]) return;
   settings.favourites[jid].notifyJoin = val;
   saveSettings();
 });
 
-ipcMain.handle('rooms:setNotifyMessage', (_e, jid, val) => {
-  if (!settings.favourites?.[jid]) return;
+ipcMain.handle('rooms:setNotifyMessage', (e, jid, val) => {
+  if (!fromRoomManager(e) || !settings.favourites?.[jid]) return;
   settings.favourites[jid].notifyMessage = val;
   saveSettings();
 });
@@ -4349,10 +4561,10 @@ function switchProfile(id) {
       const baseArgs = process.argv.slice(1).filter((a, i, arr) =>
         a !== '--profile' && arr[i - 1] !== '--profile'
       );
-      app.relaunch({ args: [...baseArgs, '--profile', id] });
+      app.relaunch(updaterPolicy.relaunchOptions({ args: [...baseArgs, '--profile', id] }));
     } else {
       updateProfiles(p => { p.active = id; });
-      app.relaunch();
+      app.relaunch(updaterPolicy.relaunchOptions());
     }
     app.quit();
   });
@@ -4376,10 +4588,14 @@ function createProfile() {
     },
   });
   dialogWin.setMenu(null);
+  const dialogContents = dialogWin.webContents;
+  guardLocalWindow(dialogContents, { file: 'profile-dialog.html' });
   dialogWin.loadFile('profile-dialog.html');
 
-  const onName = (_e, name) => {
-    if (!name || !name.trim()) return;
+  const onName = (e, name) => {
+    if (!isFromLocalPage(e, dialogContents, 'profile-dialog.html')) return;
+    if (typeof name !== 'string' || !name.trim()) return;
+    ipcMain.removeListener('profile:new-name', onName);   // one profile per dialog
     name = name.trim();
     let id;
     updateProfiles(p => {
@@ -4392,7 +4608,8 @@ function createProfile() {
     createAppMenu();
   };
 
-  ipcMain.once('profile:new-name', onName);
+  // Not once(): a message from anywhere else must not use up the dialog's answer.
+  ipcMain.on('profile:new-name', onName);
   dialogWin.on('closed', () => ipcMain.removeListener('profile:new-name', onName));
 }
 
@@ -4441,7 +4658,9 @@ function sendNotification({ title, body }) {
     const env = Object.assign({}, process.env);
     // '--' ends the options: title and body are remote text, and a DM of "--help"
     // or "-w" was parsed as an option (no notification, or one that blocks).
-    execFile('notify-send', ['--app-name=Lit Chat', '--', title, body], { env }, err => {
+    // The body is read as markup by most daemons, so it is escaped (and the
+    // title kept free of markup characters): see notify-guard.js.
+    execFile('notify-send', ['--app-name=Lit Chat', '--', plainTitle(title), markupBody(body)], { env }, err => {
       if (err) {
         // notify-send failed — fall back to Electron
         if (Notification.isSupported()) {
@@ -4617,8 +4836,8 @@ function unwatchUser(name) {
   pushWatchListToPage();
 }
 
-ipcMain.handle('watch:set', (_e, name, watched) => {
-  if (typeof name !== 'string') return false;
+ipcMain.handle('watch:set', (e, name, watched) => {
+  if (!fromLogViewer(e) || typeof name !== 'string') return false;
   if (watched) watchUser(name); else unwatchUser(name);
   return watchList.has(name.trim().toLowerCase());
 });
@@ -4666,7 +4885,9 @@ async function addWatchedUserViaPrompt(targetWin, prefill = '') {
 function pushIgnoreListToPage() {
   if (!win || win.isDestroyed()) return;
   win.webContents.executeJavaScript(
-    'window._litIgnore && window._litIgnore.set(' + JSON.stringify([...ignoreList.values()]) + ');0'
+    // Before the page filter is installed, leave the list for it to start from.
+    '(function(l) { if (window._litIgnore) window._litIgnore.set(l); else window._litIgnorePending = l; })(' +
+      JSON.stringify([...ignoreList.values()]) + ');0'
   ).catch(() => {});
 }
 
@@ -4776,7 +4997,7 @@ function createAppMenu() {
             if (!settings.prefs) settings.prefs = {};
             settings.prefs.away = menuItem.checked;
             saveSettings();
-            if (!menuItem.checked) { awayRepliedTo.clear(); awayConversations.clear(); }
+            if (!menuItem.checked) { awayLimits = createReplyLimits(); awayConversations.clear(); }
             createAppMenu();
             updateTray();
             if (win && !win.isDestroyed())
@@ -4959,6 +5180,7 @@ function createAppMenu() {
         },
         { type: 'separator' },
         // ── Photos ───────────────────────────────────────────────────────────
+        { label: 'Load Links and Images in Private Chats', submenu: buildLinkAutoloadSubmenu() },
         {
           label: 'Photo Link Duration',
           submenu: [
@@ -5025,7 +5247,7 @@ function createAppMenu() {
               if (!settings.prefs) settings.prefs = {};
               settings.prefs.lowMemoryMode = enabling;
               saveSettings();
-              app.relaunch();
+              app.relaunch(updaterPolicy.relaunchOptions());
               app.quit();
             });
           },
@@ -5036,25 +5258,23 @@ function createAppMenu() {
         { type: 'separator' },
         // ── App ──────────────────────────────────────────────────────────────
         (() => {
-          if (!app.isPackaged) return { label: 'Check for Updates (dev build)', enabled: false };
-          if (IS_PORTABLE) {
-            // Portable builds can't update themselves in place — link to releases instead.
+          if (UPDATE_MODE === 'none') return { label: 'Check for Updates (dev build)', enabled: false };
+          if (UPDATE_MODE === 'notify') {
+            // macOS and portable builds can't update themselves in place (see
+            // updateMode in updater-policy.js) — link to releases instead.
             return {
-              label: 'Get Updates on GitHub…',
-              click: () => shell.openExternal(`${RELEASES_URL}/latest`).catch(() => {}),
-            };
-          }
-          if (process.platform === 'darwin') {
-            // No auto-update on macOS (requires a signed app) — link to releases instead.
-            return {
-              label: 'Get Updates on GitHub…',
-              click: () => shell.openExternal(`${RELEASES_URL}/latest`).catch(() => {}),
+              label: updateState === 'available' ? `Get ${updateVersion} on GitHub…` : 'Get Updates on GitHub…',
+              click: () => openExternalSafe(`${RELEASES_URL}/latest`),
             };
           }
           if (updateState === 'ready')       return { label: `Install Update (${updateVersion})…`, click: () => _autoUpdater.quitAndInstall() };
           if (updateState === 'downloading') return { label: `Downloading ${updateVersion}…`, enabled: false };
           if (updateState === 'checking')    return { label: 'Checking for Updates…', enabled: false };
-          return { label: 'Check for Updates', click: () => _autoUpdater?.checkForUpdates().catch(() => {}) };
+          if (updateState === 'elsewhere')   return { label: 'Updates Are Checked by Another Profile', enabled: false };
+          return {
+            label: updateState === 'failed' ? 'Check for Updates (last check failed)' : 'Check for Updates',
+            click: checkForUpdatesNow,
+          };
         })(),
         { label: 'What\'s New…', click: () => shell.openExternal(RELEASES_URL).catch(() => {}) },
         {
@@ -5097,7 +5317,7 @@ function updateTray() {
       click: () => {
         if (!settings.prefs) settings.prefs = {};
         settings.prefs.away = !settings.prefs.away;
-        if (!settings.prefs.away) { awayRepliedTo.clear(); awayConversations.clear(); }
+        if (!settings.prefs.away) { awayLimits = createReplyLimits(); awayConversations.clear(); }
         saveSettings();
         createAppMenu();
         updateTray();
@@ -5133,27 +5353,74 @@ function setupTray() {
   createAppMenu();   // refresh the Minimize to Tray item now that tray state is known
 }
 
-function setupAutoUpdater() {
-  if (!app.isPackaged) return;
-  // See IS_PORTABLE: updating a portable copy would install the app instead.
-  if (IS_PORTABLE) return;
-  // electron-updater refuses to update unsigned apps on macOS; the menu links
-  // to the GitHub releases page instead (see createAppMenu).
-  if (process.platform === 'darwin') return;
+// Shared by every profile's process: only the lock holder checks and downloads,
+// and a new version is announced once, not once per profile.
+const UPDATE_LOCK_FILE   = path.join(BASE_USERDATA, 'updater.lock');
+const UPDATE_NOTICE_FILE = path.join(BASE_USERDATA, 'update-notice.json');
+const UPDATE_CHECK_EVERY_MS = 4 * 60 * 60 * 1000;
+const updateErrorsSeen = new Map();
+let holdsUpdateLock = false;
+let lastUpdateCheck = 0;
 
+// Failed checks and downloads go to page-errors.log (once a day per message), and
+// the menu says the last check failed. No dialog: an offline machine fails every check.
+function recordUpdateError(err) {
+  const message = String(err?.message || err).split('\n')[0].slice(0, 300);
+  console.error('[updater]', message);
+  if (updaterPolicy.shouldRecordError(updateErrorsSeen, message))
+    appendErrorLog({ what: 'update check failed', mode: UPDATE_MODE, error: message });
+  if (UPDATE_MODE === 'auto' && updateState !== 'ready') { updateState = 'failed'; createAppMenu(); }
+}
+
+function checkForUpdatesNow() {
+  if (!holdsUpdateLock) holdsUpdateLock = updaterPolicy.acquireLock(UPDATE_LOCK_FILE);
+  if (!holdsUpdateLock) return;
+  lastUpdateCheck = Date.now();
+  getAutoUpdater().checkForUpdates().catch(recordUpdateError);
+}
+
+function announceUpdate(version) {
+  const announced = updaterPolicy.loadAnnounced(UPDATE_NOTICE_FILE);
+  if (!updaterPolicy.shouldAnnounce({ latest: version, current: app.getVersion(), announced })) return;
+  updaterPolicy.saveAnnounced(UPDATE_NOTICE_FILE, version);
+  const { dialog } = require('electron');
+  dialog.showMessageBox(win, {
+    type: 'info',
+    buttons: ['Open Releases Page', 'Later'],
+    defaultId: 0,
+    cancelId: 1,
+    title: 'Update Available',
+    message: `Lit Chat ${version} is available.`,
+    detail: 'This copy of Lit Chat can\'t update itself. Download the new version from the releases page. ' +
+            'The Lit Chat menu links there too.',
+  }).then(({ response }) => {
+    if (response === 0) openExternalSafe(`${RELEASES_URL}/tag/v${encodeURIComponent(version)}`);
+  }).catch(() => {});
+}
+
+function getAutoUpdater() {
+  if (_autoUpdater) return _autoUpdater;
   const { autoUpdater } = require('electron-updater');
   _autoUpdater = autoUpdater;
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
+  // In 'notify' mode electron-updater only reads the release's update manifest.
+  autoUpdater.autoDownload = UPDATE_MODE === 'auto';
+  autoUpdater.autoInstallOnAppQuit = UPDATE_MODE === 'auto';
 
   autoUpdater.on('checking-for-update', () => {
+    if (UPDATE_MODE !== 'auto') return;
     updateState = 'checking';
     createAppMenu();
   });
 
   autoUpdater.on('update-available', info => {
-    updateState = 'downloading';
     updateVersion = info.version;
+    if (UPDATE_MODE === 'notify') {
+      updateState = 'available';
+      createAppMenu();
+      announceUpdate(info.version);
+      return;
+    }
+    updateState = 'downloading';
     createAppMenu();
     sendNotification({
       title: 'Update downloading',
@@ -5187,19 +5454,32 @@ function setupAutoUpdater() {
     });
   });
 
-  autoUpdater.on('error', err => {
-    console.error('[updater]', err.message);
-    updateState = 'idle';
-    createAppMenu();
-  });
+  autoUpdater.on('error', recordUpdateError);
+  return autoUpdater;
+}
 
-  // Check on startup, then every 4 hours until an update is downloaded. With the
-  // update already on disk, electron-updater re-fires update-available and
-  // update-downloaded on each check, which would repeat the notification and dialog.
-  autoUpdater.checkForUpdates().catch(() => {});
-  setInterval(() => {
-    if (updateState !== 'ready') autoUpdater.checkForUpdates().catch(() => {});
-  }, 4 * 60 * 60 * 1000);
+// Runs at startup and every HEARTBEAT_MS: take or refresh the updater lock, and
+// as the holder check on startup and then every 4 hours until an update is
+// downloaded. With the update already on disk, electron-updater re-fires
+// update-available and update-downloaded on each check, which would repeat the
+// notification and dialog. A process that loses the lock stops checking; one
+// that gains it (the holder quit or died) starts.
+function updaterTick() {
+  holdsUpdateLock = updaterPolicy.acquireLock(UPDATE_LOCK_FILE);
+  if (!holdsUpdateLock) {
+    if (updateState === 'idle' || updateState === 'failed') { updateState = 'elsewhere'; createAppMenu(); }
+    return;
+  }
+  if (updateState === 'elsewhere') { updateState = 'idle'; createAppMenu(); }
+  if (updateState === 'ready') return;
+  if (Date.now() - lastUpdateCheck >= UPDATE_CHECK_EVERY_MS) checkForUpdatesNow();
+}
+
+function setupAutoUpdater() {
+  if (UPDATE_MODE === 'none') return;
+  app.on('will-quit', () => updaterPolicy.releaseLock(UPDATE_LOCK_FILE));
+  updaterTick();
+  setInterval(updaterTick, updaterPolicy.HEARTBEAT_MS);
 }
 
 // ── PicPub photo sharing ─────────────────────────────────────────────────────
@@ -5295,7 +5575,8 @@ function buildUploadBody(chunks, filename, mimeType) {
     chunks[i] = null;
   }
   tail.copy(body, off);
-  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+  // file: the file's bytes inside the body, cleaned there in place (stripMetadata)
+  return { body, file: body.subarray(head.length, off), contentType: `multipart/form-data; boundary=${boundary}` };
 }
 
 async function uploadToAlbum(album, upload) {
@@ -5323,48 +5604,38 @@ async function uploadToAlbum(album, upload) {
 // We deliberately never read from file.path: drags materialised into temp files
 // (screenshot tools, browsers) can leave a stale/reused path whose on-disk content
 // is the *previous* drag, which then dedupes server-side to an older album image.
-const pendingUploads = new Map();   // uploadId → { chunks: Buffer[], bytes, startedAt }
-const UPLOAD_STALE_MS = 15 * 60 * 1000;
-// Everything received is held in memory until the upload is sent, so cap it:
-// a multi-GB drop swapped machines with 4 GB of RAM, and page script could keep
-// sending chunks. The page checks this too, before sending anything.
-const MAX_UPLOAD_BYTES = 300 * 1024 * 1024;
-function sweepStaleUploads() {
-  const cutoff = Date.now() - UPLOAD_STALE_MS;
-  for (const [id, u] of pendingUploads) if (u.startedAt < cutoff) pendingUploads.delete(id);
-}
-// Also on a timer: without it, leftovers were only dropped when the next upload started.
-setInterval(sweepStaleUploads, 5 * 60 * 1000);
+// Limits on chunk size and type, uploads open at once and bytes held: upload-limits.js.
+const { createUploadStore, thumbFromDataUrl, MAX_UPLOAD_BYTES } = require('./upload-limits');
+const { stripMetadata } = require('./strip-metadata');
+const pendingUploads = createUploadStore();
+// Drops uploads abandoned mid-transfer (page reloaded or crashed).
+setInterval(() => pendingUploads.sweep(), 60 * 1000);
+const uploadSenders = new WeakSet();   // pages whose leftovers are dropped when they close
 
 ipcMain.handle('picpub:uploadChunk', (e, uploadId, chunk) => {
   if (!fromChatPage(e)) return false;
-  if (typeof uploadId !== 'string' || !uploadId || !chunk) return false;
-  let u = pendingUploads.get(uploadId);
-  if (!u) {
-    sweepStaleUploads();   // drop leftovers from renderers that died mid-transfer
-    u = { chunks: [], bytes: 0, startedAt: Date.now() };
-    pendingUploads.set(uploadId, u);
+  const wc = e.sender;
+  if (!uploadSenders.has(wc)) {
+    uploadSenders.add(wc);
+    const id = wc.id;
+    wc.once('destroyed', () => pendingUploads.dropSender(id));
   }
-  // Wrap the deserialised bytes in place — Buffer.from(typedArray) would copy them
-  const buf = ArrayBuffer.isView(chunk)
-    ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-    : Buffer.from(chunk);
-  if (u.bytes + buf.length > MAX_UPLOAD_BYTES) { pendingUploads.delete(uploadId); return false; }
-  u.chunks.push(buf);
-  u.bytes += buf.length;
-  return true;
+  return pendingUploads.addChunk(wc.id, uploadId, chunk);
 });
 
-ipcMain.handle('picpub:uploadAbort', (_e, uploadId) => { pendingUploads.delete(uploadId); });
+ipcMain.handle('picpub:uploadAbort', (e, uploadId) => { pendingUploads.abort(e.sender.id, uploadId); });
 
 ipcMain.handle('picpub:upload', async (e, partnerUsername, fileName, mimeType, uploadId) => {
   if (!fromChatPage(e)) return { ok: false, error: 'not allowed from this page' };
-  const pending = pendingUploads.get(uploadId);
-  pendingUploads.delete(uploadId);
+  const pending = pendingUploads.take(e.sender.id, uploadId);
   try {
     if (!pending || !pending.bytes) throw new Error('Dropped file is empty');
     const filename = path.basename(String(fileName || 'image'));
-    const upload = buildUploadBody(pending.chunks, filename, mimeType);
+    let upload = buildUploadBody(pending.chunks, filename, mimeType);
+    // Location, camera and capture time come out before anything is sent; a file
+    // that cannot be cleaned throws and is not sent. Video is cleaned in place.
+    const cleaned = stripMetadata(upload.file, { inPlace: true });
+    if (cleaned !== upload.file) upload = buildUploadBody([cleaned], filename, mimeType);
     let album = await getOrCreateDMAlbum(partnerUsername);
     let res = await uploadToAlbum(album, upload);
     // Album was deleted server-side while our cache still considered it valid — retry once
@@ -5460,15 +5731,16 @@ const TOKEN_RE = /^[a-f0-9]+$/;      // picpub album token
 // The page captures a thumbnail every time a photo renders (history, reconnect
 // replays), so most calls find it saved already: then only the modification
 // time is bumped, which is what the one-year thumbnail pruning goes by.
-ipcMain.handle('thumbs:save', async (_e, hash, dataUrl) => {
+ipcMain.handle('thumbs:save', async (e, hash, dataUrl) => {
   try {
-    if (typeof hash !== 'string' || !HASH_RE.test(hash) || typeof dataUrl !== 'string') return;
+    if (!fromChatPage(e) || typeof hash !== 'string' || !HASH_RE.test(hash)) return;
+    const bytes = thumbFromDataUrl(dataUrl);   // size and type limits: upload-limits.js
+    if (!bytes) return;
     const file = path.join(THUMBS_DIR, hash + '.jpg');
     const now = new Date();
     if (await fs.promises.utimes(file, now, now).then(() => true, () => false)) return;
     await fs.promises.mkdir(THUMBS_DIR, { recursive: true });
-    const b64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
-    await fs.promises.writeFile(file, Buffer.from(b64, 'base64'));
+    await fs.promises.writeFile(file, bytes);
   } catch (e) { console.warn('[thumbs:save]', e.message); }
 });
 
@@ -5522,38 +5794,49 @@ const LINK_CACHE_MAX = 200;
 const PREVIEW_MAX_BYTES = 256 * 1024;   // og:/title tags live in <head>; never slurp a whole page
 
 const PREVIEW_MAX_HOPS = 5;
+const PREVIEW_IMAGE_MAX_BYTES = 1024 * 1024;
+const PREVIEW_IMAGE_CACHE_BYTES = 8 * 1024 * 1024;
+const previewImageCache = new Map();   // image url → data: URL ('' for none), oldest first
+let previewImageCacheBytes = 0;
 
-// One request for a preview, through Chromium's stack like picpubFetch (so the
-// system proxy applies), without following redirects: the caller re-checks each
-// hop, because a public page can redirect to a LAN address. Resolves
-// { redirect: url }, { html: string } (at most maxBytes read), or { html: null }
-// for non-2xx and non-HTML responses, whose bodies are never downloaded.
-// No cookies are sent (useSessionCookies is off by default).
-function previewRequest(url, deadline, maxBytes) {
+// One hop through Chromium's stack, for when a system proxy applies: Node's
+// http (preview-fetch.js) would bypass the proxy and reveal the user's address
+// to the linked site. The proxy resolves the name itself, so here the
+// connection cannot be tied to the address checked locally. Same contract as
+// pinnedRequest in preview-fetch.js. No cookies are sent (useSessionCookies is
+// off by default).
+function proxiedPreviewRequest(url, _addresses, opts) {
   return new Promise((resolve, reject) => {
     const req = net.request({ url, redirect: 'manual' });
-    req.setHeader('User-Agent', 'Mozilla/5.0 (compatible; LitChat/1.0)');
-    req.setHeader('Accept', 'text/html,application/xhtml+xml');
+    req.setHeader('User-Agent', PREVIEW_USER_AGENT);
+    req.setHeader('Accept', opts.accept);
     let settled = false;
-    const timer = setTimeout(() => { req.abort(); finish(reject, new Error('timeout')); }, Math.max(0, deadline - Date.now()));
+    const timer = setTimeout(() => { req.abort(); finish(reject, new Error('timeout')); }, Math.max(0, opts.deadline - Date.now()));
     const finish = (fn, v) => { if (!settled) { settled = true; clearTimeout(timer); fn(v); } };
     // Not calling followRedirect() cancels the redirect.
-    req.on('redirect', (_status, _method, redirectUrl) => { req.abort(); finish(resolve, { redirect: redirectUrl }); });
+    req.on('redirect', (_status, _method, redirectUrl) => {
+      req.abort();
+      let next = null;
+      try { next = new URL(redirectUrl, url).href; } catch {}
+      finish(resolve, next ? { redirect: next } : { body: null });
+    });
     req.on('response', res => {
-      const ctype = String([].concat(res.headers['content-type'] || '')[0]).toLowerCase();
-      if (res.statusCode < 200 || res.statusCode >= 300 || !/^(text\/html|application\/xhtml\+xml)\b/.test(ctype)) {
+      const type = String([].concat(res.headers['content-type'] || '')[0]).toLowerCase();
+      if (res.statusCode < 200 || res.statusCode >= 300 || !opts.okType.test(type)) {
         req.abort();
-        return finish(resolve, { html: null });
+        return finish(resolve, { body: null });
       }
       const chunks = [];
       let total = 0;
-      const done = () => finish(resolve, { html: Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8') });
       res.on('data', c => {
         chunks.push(c);
         total += c.length;
-        if (total >= maxBytes) { req.abort(); done(); }
+        if (total > opts.maxBytes) {
+          req.abort();
+          finish(resolve, opts.truncate ? { body: Buffer.concat(chunks).subarray(0, opts.maxBytes), type } : { body: null });
+        }
       });
-      res.on('end', done);
+      res.on('end', () => finish(resolve, { body: Buffer.concat(chunks), type }));
       res.on('error', e => finish(reject, e));
     });
     req.on('error', e => finish(reject, e));
@@ -5561,43 +5844,111 @@ function previewRequest(url, deadline, maxBytes) {
   });
 }
 
-// The page HTML for a preview, or null. Every hop must pass isPreviewableUrl and
-// resolve only to public addresses (see preview-guard.js).
-async function fetchPreviewHtml(url) {
-  const deadline = Date.now() + 5000;
-  let target = url;
-  for (let hop = 0; hop <= PREVIEW_MAX_HOPS; hop++) {
-    if (!isPreviewableUrl(target) || !(await resolvesToPublic(target))) return null;
-    const r = await previewRequest(target, deadline, PREVIEW_MAX_BYTES);
-    if (!r.redirect) return r.html;
-    target = new URL(r.redirect, target).href;
-  }
-  return null;
+// Every hop must pass the URL checks and resolve only to public addresses (see
+// preview-guard.js), and without a proxy the request connects to exactly the
+// addresses that were checked (see preview-fetch.js).
+async function fetchForPreview(url, opts) {
+  let proxied = false;
+  try { proxied = (await session.defaultSession.resolveProxy(url)).trim() !== 'DIRECT'; } catch {}
+  return fetchGuarded(url, { maxHops: PREVIEW_MAX_HOPS, request: proxied ? proxiedPreviewRequest : pinnedRequest, ...opts });
 }
 
-ipcMain.handle('links:preview', async (_e, url) => {
+// The og:image as a data: URL, fetched here under the same rules as the page,
+// so the chat page never requests it itself: an <img> there would go out with
+// the chat's cookies to whatever address the linked page named (the chat site's
+// own logout URL, a router on the LAN). Only raster types are accepted; the
+// image is decoded by the chat page, never by this process.
+async function previewImageData(raw, pageUrl) {
+  const url = previewImageUrl(raw, pageUrl);
+  if (!url) return null;
+  if (previewImageCache.has(url)) return previewImageCache.get(url) || null;
+  let data = '';
+  try {
+    const r = await fetchForPreview(url, {
+      allowUrl: isPreviewImageUrl, maxBytes: PREVIEW_IMAGE_MAX_BYTES,
+      accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif', okType: PREVIEW_IMAGE_TYPE,
+    });
+    if (r) data = `data:${r.type.split(';')[0].trim()};base64,${r.body.toString('base64')}`;
+  } catch {}
+  previewImageCache.set(url, data);
+  previewImageCacheBytes += data.length;
+  while (previewImageCacheBytes > PREVIEW_IMAGE_CACHE_BYTES && previewImageCache.size > 1) {
+    const [oldest, v] = previewImageCache.entries().next().value;
+    previewImageCache.delete(oldest);
+    previewImageCacheBytes -= v.length;
+  }
+  return data || null;
+}
+
+ipcMain.handle('links:preview', async (e, url) => {
+  if (!fromChatPage(e)) return null;
   if (typeof url !== 'string' || !isPreviewableUrl(url)) return null;
+  // The cache keeps the checked image URL, not the image: the image data has a
+  // byte budget of its own (previewImageCache).
+  const withImage = async r => r && { title: r.title, description: r.description, siteName: r.siteName,
+    image: r.imageUrl ? await previewImageData(r.imageUrl, r.imageUrl) : null };
   const cached = linkPreviewCache.get(url);
-  if (cached && Date.now() - cached.ts < 3_600_000) return cached.result;
+  if (cached && Date.now() - cached.ts < 3_600_000) return withImage(cached.result);
   if (linkPreviewCache.size >= LINK_CACHE_MAX) linkPreviewCache.delete(linkPreviewCache.keys().next().value);
   try {
-    const html = await fetchPreviewHtml(url);
-    if (!html) { linkPreviewCache.set(url, { result: null, ts: Date.now() }); return null; }
-    const { title, description, image, siteName } = parseLinkMeta(html);
+    const page = await fetchForPreview(url, { maxBytes: PREVIEW_MAX_BYTES, accept: 'text/html,application/xhtml+xml', okType: PREVIEW_HTML_TYPE, truncate: true });
+    if (!page) { linkPreviewCache.set(url, { result: null, ts: Date.now() }); return null; }
+    const { title, description, image, siteName } = parseLinkMeta(page.body.toString('utf8'));
     if (!title && !description) { linkPreviewCache.set(url, { result: null, ts: Date.now() }); return null; }
-    const result = { title, description: description ? description.slice(0, 200) : null, image, siteName };
+    // Relative og:image values resolve against where the page actually came from.
+    const result = { title, description: description ? description.slice(0, 200) : null,
+      imageUrl: image ? previewImageUrl(image, page.url) : null, siteName };
     linkPreviewCache.set(url, { result, ts: Date.now() });
-    return result;
+    return withImage(result);
   } catch {
     linkPreviewCache.set(url, { result: null, ts: Date.now() });
     return null;
   }
 });
 
+// Whether third-party links and images in a private chat with `peer` may load
+// by themselves (Menu → Load Links and Images in Private Chats; see written-to.js).
+ipcMain.handle('links:autoload', (e, peer) => {
+  if (!fromChatPage(e) || typeof peer !== 'string') return false;
+  return autoloadAllowed(settings.prefs?.linkAutoload, writtenTo, peer);
+});
+
+// Adds people the user wrote to, saves the set, and lets the page load what it
+// held back from them.
+function noteWrittenTo(added) {
+  if (!added.length) return;
+  try { saveWrittenTo(writtenTo); } catch (e) { console.warn('[links] could not save written-to.json:', e.message); }
+  if (autoloadMode(settings.prefs?.linkAutoload) !== 'known' || !win || win.isDestroyed()) return;
+  win.webContents.executeJavaScript(
+    `if (window._litAutoloadAllowed) window._litAutoloadAllowed(${JSON.stringify(added)});`).catch(() => {});
+}
+
+function buildLinkAutoloadSubmenu() {
+  const current = autoloadMode(settings.prefs?.linkAutoload);
+  return [
+    { mode: 'always', label: 'Always' },
+    { mode: 'known',  label: 'Only from People I Have Written To' },
+    { mode: 'never',  label: 'Never Automatically (Click to Load)' },
+  ].map(({ mode, label }) => ({
+    label,
+    type: 'checkbox',
+    checked: current === mode,
+    click: () => {
+      if (!settings.prefs) settings.prefs = {};
+      settings.prefs.linkAutoload = mode;
+      saveSettings();
+      createAppMenu();
+      if (mode === 'always' && win && !win.isDestroyed())
+        win.webContents.executeJavaScript(`if (window._litAutoloadAllowed) window._litAutoloadAllowed('*');`).catch(() => {});
+    },
+  }));
+}
+
 // ── Photo gallery ─────────────────────────────────────────────────────────────
 
 ipcMain.handle('logs:dmPhotos', async (e, username) => {
   if (!fromChatPage(e)) return [];
+  await warmPeerIndex();
   const seen = new Set();
   const photos = [];
   for (const m of messagesWithPeer(username)) {
@@ -5767,6 +6118,47 @@ function injectImageSharing() {
         return !(jid.indexOf('/') === -1 && jid.indexOf('@conference.') !== -1);
       }
 
+      // In a private chat a link's preview or a direct image from another host
+      // loads by itself only if the main process says so (Menu → Load Links and
+      // Images in Private Chats; by default only from people the user has written
+      // to). Otherwise a click-to-load placeholder stands in for it: fetching it
+      // would tell the sender's chosen server this user's IP address.
+      function peerOfPane(el) {
+        var pane = el.closest && el.closest('.room-pane[data-roomjid]');
+        var jid = (pane && pane.dataset.roomjid) || '';
+        var slash = jid.indexOf('/');
+        return (slash !== -1 ? jid.slice(slash + 1) : jid.split('@')[0]).trim().toLowerCase();
+      }
+      function mayAutoload(li) {
+        if (!window.litChat || !window.litChat.mayAutoload) return Promise.resolve(false);
+        return window.litChat.mayAutoload(peerOfPane(li)).catch(function() { return false; });
+      }
+      function deferLoad(li, what, url, load) {
+        var host = url;
+        try { host = new URL(url).hostname; } catch (e) {}
+        var ph = document.createElement('span');
+        ph.className = 'lit-deferred';
+        ph.setAttribute('role', 'button');
+        ph.tabIndex = 0;
+        ph.dataset.litDeferPeer = peerOfPane(li);
+        ph.title = 'Not loaded automatically: loading it tells ' + host + ' your IP address.';
+        ph.style.cssText = 'display:block;width:fit-content;margin:4px 0 2px;padding:3px 9px;border-radius:5px;' +
+          'background:rgba(124,92,191,0.16);color:#a99be0;font-size:12px;cursor:pointer;user-select:none';
+        ph.textContent = (what === 'image' ? '\\u{1F5BC} Load image from ' : '\\u{1F517} Load preview from ') + host;
+        ph._litLoad = function() { if (!ph.isConnected) return; ph.remove(); load(); };
+        ph.addEventListener('click', function(e) { e.preventDefault(); e.stopPropagation(); ph._litLoad(); });
+        ph.addEventListener('keydown', function(e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ph._litLoad(); } });
+        li.appendChild(ph);
+      }
+      // Called by the main process when the user writes to someone (peers: their
+      // lowercased nicks) or switches to always loading ('*'). History blocks
+      // (injectDMHistory) put their own _litLoad on their placeholders.
+      window._litAutoloadAllowed = function(peers) {
+        document.querySelectorAll('.lit-deferred').forEach(function(ph) {
+          if ((peers === '*' || peers.indexOf(ph.dataset.litDeferPeer) !== -1) && ph._litLoad) ph._litLoad();
+        });
+      };
+
       function renderPhotoMsg(li) {
         if (li._litPhotoRendered) return;
         // Never enhance app-injected content (restored DM history renders its own media).
@@ -5827,14 +6219,22 @@ function injectImageSharing() {
         if (!photo || (photo.kind !== 'image' && photo.kind !== 'native')) return;
         var iurl = photo.url;
         li._litPhotoRendered = true;
-        var imgThumb = makeThumb(iurl, function() { window.open(iurl); });
-        imgThumb.addEventListener('load', function() {
-          var ul = li.closest('ul');
-          var s = ul && (ul.closest('.message-pane-wrapper') || ul.parentElement);
-          if (s) s.scrollTop = s.scrollHeight;
-          hideImgUrl(li, iurl);
-        }, { once: true });
-        li.appendChild(imgThumb);
+        function showImage() {
+          var imgThumb = makeThumb(iurl, function() { window.open(iurl); });
+          imgThumb.addEventListener('load', function() {
+            var ul = li.closest('ul');
+            var s = ul && (ul.closest('.message-pane-wrapper') || ul.parentElement);
+            if (s) s.scrollTop = s.scrollHeight;
+            hideImgUrl(li, iurl);
+          }, { once: true });
+          li.appendChild(imgThumb);
+        }
+        // The app's own image host learns nothing from this that it didn't already.
+        if (/^https:\\/\\/picpub\\.art\\//i.test(iurl)) { showImage(); return; }
+        mayAutoload(li).then(function(ok) {
+          if (!li.isConnected) return;
+          if (ok) showImage(); else deferLoad(li, 'image', iurl, showImage);
+        });
       }
 
       // A "message" is a direct <li> child of the observed pane that the app
@@ -5882,6 +6282,12 @@ function injectImageSharing() {
         var url = m[1].replace(/[.,;:!?)]+$/, ''); // strip trailing punctuation
         if (/picpub\\.art/.test(url) || _previewSkipRe.test(url)) return;
         if (!window.litChat || !window.litChat.getLinkPreview) return;
+        mayAutoload(li).then(function(ok) {
+          if (!li.isConnected) return;
+          if (ok) loadLinkPreview(li, url); else deferLoad(li, 'link', url, function() { loadLinkPreview(li, url); });
+        });
+      }
+      function loadLinkPreview(li, url) {
         window.litChat.getLinkPreview(url).then(function(p) {
           if (!p || !li.isConnected) return;
           var card = document.createElement('div');
@@ -5911,7 +6317,9 @@ function injectImageSharing() {
             txt.appendChild(desc);
           }
           card.appendChild(txt);
-          if (p.image) {
+          // The main process fetched and checked the image (links:preview): only
+          // the data: URL it hands back is shown, never a URL from the page.
+          if (p.image && /^data:image\\/(?:png|jpeg|gif|webp|avif);base64,/.test(p.image)) {
             var thumb = document.createElement('img');
             thumb.src = p.image;
             thumb.style.cssText = 'width:64px;height:64px;object-fit:cover;border-radius:4px;flex-shrink:0';
@@ -6496,6 +6904,7 @@ function attachBOSHLogger() {
       if (sent) {
         const sentMsgs = extractMessages(sent.postData, 'sent', sent.ts);
         writeMessages(sentMsgs);
+        noteWrittenTo(recordSent(writtenTo, sentMsgs, m => autoReplies.take(m.to, m.body)));
         // Detect our own Literotica username from the local-part of our JID
         if (!myLitUsername) {
           for (const m of sentMsgs) {
@@ -6612,7 +7021,7 @@ Promise.all([app.whenReady(), instanceClaim]).then(([, isPrimary]) => {
   setupAutoUpdater();
   pruneStaleState();
 
-  // A damaged settings.json or profiles.json was replaced by defaults at startup.
+  // A damaged settings, profiles, list or notes file was replaced by defaults at startup.
   if (damagedFiles.length) {
     require('electron').dialog.showMessageBox({
       type: 'warning',
@@ -6635,35 +7044,34 @@ Promise.all([app.whenReady(), instanceClaim]).then(([, isPrimary]) => {
 
   const sess = session.fromPartition(PARTITION);
 
-  // Block the site's notification permission — it fires a popup for every room message.
-  // Our own DM/presence notifications go through sendNotification() directly and are unaffected.
-  // Link windows and the story <webview> share this session but show any site someone
-  // links in chat, so outside literotica.com (including frames embedded in the chat
-  // page) only harmless permissions are granted: no camera, microphone, location,
-  // clipboard reading or launching external apps.
-  const isLitOrigin = u => {
-    try { const h = new URL(u).hostname; return h === 'literotica.com' || h.endsWith('.literotica.com'); }
-    catch { return false; }
-  };
-  const ANY_SITE_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock']);
-  // Camera and microphone are refused for every page, literotica.com included: the app
-  // has no use for them, and on macOS a grant here makes the system ask the user for
-  // microphone access. Each refusal is logged (at most once a minute per page) so a
-  // bug report shows which page asked.
+  // Web permissions come from an allowlist (permissions.js): the chat's session
+  // also holds link windows and the story <webview>, which show any site someone
+  // links in chat, and the default session holds the app's own windows. The site's
+  // notifications are refused (it fires a popup for every room message; our own
+  // DM/presence notifications go through sendNotification() and are unaffected),
+  // and so are camera, microphone, screen capture and launching external apps.
+  // Requests, permission checks and device access all get the same answer.
+  // Camera and microphone requests are logged (at most once a minute per page) so a
+  // bug report shows which page asked: on macOS a grant would make the system ask
+  // the user for microphone access.
   const mediaRefusalsLogged = new Map(); // requestingUrl → last logged time
-  sess.setPermissionRequestHandler((webContents, permission, callback, details) => {
-    if (permission === 'notifications') return callback(false);
-    if (permission === 'media') {
-      const url = String(details.requestingUrl || '');
-      const now = Date.now();
-      if (!(now - (mediaRefusalsLogged.get(url) || 0) < 60_000)) {
-        mediaRefusalsLogged.set(url, now);
-        appendErrorLog({ what: 'media permission refused', url, mediaTypes: details.mediaTypes });
+  for (const s of [sess, session.defaultSession]) {
+    s.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      if (permission === 'media') {
+        const url = String(details.requestingUrl || '').slice(0, 300);
+        const now = Date.now();
+        if (!(now - (mediaRefusalsLogged.get(url) || 0) < 60_000)) {
+          if (mediaRefusalsLogged.size > 200) mediaRefusalsLogged.clear();
+          mediaRefusalsLogged.set(url, now);
+          appendErrorLog({ what: 'media permission refused', url, mediaTypes: details.mediaTypes });
+        }
       }
-      return callback(false);
-    }
-    callback(ANY_SITE_PERMISSIONS.has(permission) || isLitOrigin(details.requestingUrl));
-  });
+      callback(isPermissionAllowed(permission, details.requestingUrl));
+    });
+    s.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
+      isPermissionAllowed(permission, details?.requestingUrl || requestingOrigin));
+    s.setDevicePermissionHandler(() => false);   // no HID, serial or USB devices
+  }
 
   // Silence the site's broken favicon requests
   sess.webRequest.onBeforeRequest(

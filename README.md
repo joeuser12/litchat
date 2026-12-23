@@ -117,6 +117,34 @@ Logs, settings, and customisations are stored under a per-profile subdirectory:
 
 The first profile is always named `default`.
 
+## Privacy
+
+Besides chat.literotica.com and the Literotica pages you open, the app makes these requests of its own.
+
+**Links and images in private messages.** When a private message contains a link, the app fetches the start of that page (at most 256 KB, at most five redirects) to show a preview card with its title, description and picture. A direct image link (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`) is shown inline, loaded by the chat page from the server it names. Either way that server sees your IP address, so ☰ → **Load Links and Images in Private Chats** decides when this happens on its own:
+
+- **Always**: as soon as the message arrives.
+- **Only from People I Have Written To** (the default): automatically only in private chats with people you have sent a private message to. Anyone else's links and images show a **Load preview from …** or **Load image from …** button instead, and nothing is fetched until you click it. Once you write to that person, what was held back in the open chat loads. Automatic away replies don't count as writing to someone.
+- **Never Automatically**: always the button.
+
+The list of people you have written to is kept in `written-to.json` in your profile folder. It starts empty when you first run a version with this setting and fills as you send messages; opening a private chat also adds that person if the chat's saved history holds a message from you (only the plain away message is left out there, so replies written by a language-model away mode count).
+
+Preview requests come from the app itself, not the chat page: they carry no cookies, use an ordinary Chrome user agent that doesn't name the app, go only to `http`/`https` on the standard ports, never to addresses on your own computer or network, and are checked again at every redirect. Without a system proxy, the request connects to exactly the address that was checked. With a proxy, the request goes through the proxy, which looks up the name itself. The preview's picture is fetched the same way (https only, never from literotica.com, at most 1 MB, PNG, JPEG, GIF, WebP or AVIF) and handed to the chat page as data, so the page never requests it.
+
+Images uploaded to or linked from picpub.art, the photo service the app shares pictures through, always load, in private chats and rooms alike: the app talks to that service anyway. Links and images posted in public rooms are never previewed or loaded inline, whatever the setting.
+
+**Link windows.** A link you open in the app opens in its own window. Literotica pages use the chat's session, so you stay logged in. Any other site gets a separate session that is kept only in memory and cleared when the app quits, never sees the chat's cookies, and is not granted camera, microphone, location or notification access. A window stays in its session: following a link or redirect from one kind of site to the other opens a new window.
+
+**Photo sharing.** Sending a photo or video uploads it to picpub.art. Before it is sent, the app removes the hidden details stored in the file: the location, the camera make and model, the time it was taken, editing software, comments and embedded thumbnails. The picture itself is not changed. This works for JPEG, PNG, GIF and WebP pictures and for MP4 and MOV videos; any other kind of file is refused instead of being sent as it is. Small thumbnails of photos shared through picpub.art are kept in `thumbs/` in your profile folder, so the photo gallery can show them after the album expires.
+
+**Story search.** Searching from the toolbar sends your search to stories.picpub.art.
+
+**Updates.** Packaged builds check GitHub for a new release at startup and every four hours. With several profiles open, only one of them checks. The installed Windows app and the Linux AppImage download the new version when there is one. The portable Windows build and the macOS build cannot update themselves: they only check, and tell you once about each new version.
+
+**Away replies from a language model.** Only if you set the away message to `llama-server:…` or `openrouter:…`. Then each private message that arrives while you are away is sent, with your recent conversation with that person, to the llama-server address you gave or to openrouter.ai (with the key from `openrouter.key` in your profile folder).
+
+**Stored on your computer.** Everything stays in your profile folder (see User data): chat logs of every room and private message (`logs/`), settings, notes and watched users, the ignore list, the people you have written to, which chat partners run Lit Chat (`peercaps.json`), photo thumbnails, errors reported by the chat page (`page-errors.log`), and the browser session with your login cookies.
+
 ## Customisation
 
 Select a theme from the **Theme** menu. Your choice is saved per profile.

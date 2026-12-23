@@ -6,6 +6,103 @@ so keep the heading format `## [x.y.z] - YYYY-MM-DD`.
 
 Versions before 0.9.0 are not listed here; see the [tags](https://github.com/joeuser12/litchat/tags).
 
+## [0.9.38] - 2026-12-23
+
+### Security
+- **Strangers can no longer learn your IP address by sending you a link.** Lit Chat used to fetch a
+  link's preview and load a linked image as soon as a private message arrived, which told the
+  sender's chosen server where you are. Now this happens on its own only in private chats with
+  people you have written to; for anyone else you see a "Load preview" or "Load image" button.
+  Change it under ☰ → Load Links and Images in Private Chats (Always, Only from People I Have
+  Written To, Never Automatically). Photos shared through picpub.art still show as before.
+- **Link previews give away less and can reach less.** They no longer name Lit Chat to the sites
+  they come from, can no longer be pointed at your own computer or network in ways that slipped
+  through before, and the preview picture can no longer make the chat page open a Literotica
+  address (such as one that logs you out).
+- **Links to other sites open in their own session.** A link to a site other than Literotica now
+  opens in a window whose session is kept only in memory, so those sites never share storage with
+  your chat login.
+- **Photos and videos no longer reveal where they were taken.** Before a photo or video is sent,
+  Lit Chat now removes the hidden details phones and cameras store in it: the location, the
+  camera make and model, the time it was taken, editing software, comments and embedded
+  thumbnails. The picture itself is not changed, and it still shows the right way up. HEIC and
+  AVIF photos, and video formats other than MP4 and MOV, can't be cleaned this way, so Lit Chat
+  says so instead of sending them; save or export the photo as JPEG and send that.
+- **The Chat Logs, Rooms, Stories and New Profile windows can no longer be sent to another page.**
+  A link dropped onto one of them, or a redirect, could load a web page in that window, and that
+  page could then use the window's functions: in Chat Logs, read and delete your logs. These
+  windows now stay on their own page, and links in them open in a link window as before.
+- **Pages get only the browser permissions the chat needs.** Literotica pages were allowed
+  everything except notifications, camera and microphone. Now every page may go fullscreen, copy to
+  the clipboard and lock the pointer, Literotica's own pages may also read the clipboard, and
+  everything else, including screen sharing, location and opening other apps, is refused.
+- **Chat functions go only to the real chat page.** Lit Chat now gives its chat functions only to
+  the chat at `https://chat.literotica.com`, never to a plain-http page claiming to be the chat.
+- **Messages are read strictly by their structure.** A message hidden inside another one, or a
+  fake sender, type, text or timestamp tucked into a message, can no longer pass for the real thing
+  in your logs, notifications or away replies.
+- **The away reply can no longer be steered by a private message** that pretends to be
+  instructions to the language model.
+- **Lit Chat answers other copies of itself only when it should.** The hidden hello that lets two
+  copies of Lit Chat recognise each other was answered every time, in any kind of message, so
+  someone could make your app send messages over and over. It now answers only a private message,
+  and only once per person per session.
+- **Limits on what the chat page can ask of the app.** The chat page can no longer make Lit Chat
+  hold an unlimited amount of upload data in memory, save something other than a small picture as
+  a photo thumbnail, or flood `page-errors.log`.
+- **Updated Electron to 43.10.1.** Lit Chat was still on the first Electron 43 release, which has
+  since had a dozen security fixes. The auto-updater was updated too, and it now handles redirects
+  and its download cache more safely.
+- **Hardened the packaged app.** Lit Chat now ignores settings that could make it run other code at
+  start-up, such as ELECTRON_RUN_AS_NODE, NODE_OPTIONS and --inspect, and it only loads its own
+  bundled code.
+
+### Fixed
+- **Opening a private chat no longer freezes Lit Chat on a large chat history.** Finding the earlier
+  messages with one person used to read every chat log, so with a long history the app stopped for a
+  few seconds each time a private tab or the gallery opened. Lit Chat now keeps a small index of
+  private messages (`logs/dm-index.json`, safe to delete) and reads only that person's messages.
+- **Deleting one message in Chat Logs deletes only that message.** Messages that arrived together and
+  started with the same text were all deleted when you deleted one of them.
+- **A crash while saving can no longer empty your ignore list, watch list or notes.** These files are
+  now saved in a way that leaves the old copy in place until the new one is complete. If one of them
+  is ever damaged, Lit Chat keeps a copy of it and tells you at startup instead of starting over with
+  an empty list.
+- **Ignore works from the moment the chat opens.** Messages that arrived just after the page loaded
+  could show even when their sender was ignored, and if the page wasn't ready in time, ignore was off
+  until the next reload. If ignore ever fails to start, Lit Chat now says so in `page-errors.log`.
+- **Ignored users' old private messages are hidden too.** The earlier messages Lit Chat shows when you
+  open a private tab now leave out lines from people you ignore, and ignoring someone hides them
+  straight away.
+- **Messages delivered while you were offline no longer trigger away replies** when you log in.
+- **Notifications show `<`, `>` and `&` in a message as typed,** instead of formatting the text or
+  showing nothing.
+- **Updates keep working after a broken release build.** A release is now published only when every
+  platform built and its update files are all there. Before, a failed build could still publish a
+  release, and installed copies then quietly stopped finding updates.
+- **Restarting from the Linux AppImage works.** Switching profile or turning Low Memory Mode on or off
+  closed the AppImage without starting it again.
+- **One update download, however many profiles are open.** Each open profile used to check for and
+  download the same update. Now one does, and another takes over if it closes.
+- Failed update checks are written to `page-errors.log` (once a day per problem), and the menu says
+  the last check failed, instead of failing without a word.
+- Copying a link or image address can no longer fail silently: if the system clipboard refuses the
+  copy, the error is logged.
+- Link previews for pages with certain non-English characters before the title showed a garbled
+  title.
+
+### Changed
+- **Away replies have overall limits.** One fixed reply per person (even from another room), at most
+  25 replies per person and 60 an hour in total, a few seconds apart. Replies written by a language
+  model are kept to one short line.
+- **A burst of private messages shows at most 5 notifications a minute;** the rest are summed up in
+  one "More private messages" notification.
+
+### Added
+- **macOS and the Windows portable version now say when an update is out.** They can't update
+  themselves, so Lit Chat tells you once about each new version and offers to open the releases page.
+  The menu shows the new version too.
+
 ## [0.9.37] - 2026-12-23
 
 ### Security
