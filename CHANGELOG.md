@@ -6,6 +6,14 @@ so keep the heading format `## [x.y.z] - YYYY-MM-DD`.
 
 Versions before 0.9.0 are not listed here; see the [tags](https://github.com/joeuser12/litchat/tags).
 
+## [0.9.37] - 2026-12-23
+
+### Security
+- Fixed a way another chat user could fake messages with a crafted link sent in a private message.
+  A message that looked like it came from someone else could show up in your notifications and
+  chat logs, and with an away reply turned on Lit Chat would answer that person. Lit Chat now reads
+  messages only from the chat's own connection to Literotica.
+
 ## [0.9.36] - 2026-12-05
 
 ### Fixed

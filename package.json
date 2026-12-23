@@ -1,6 +1,6 @@
 {
   "name": "lit-chat",
-  "version": "0.9.36",
+  "version": "0.9.37",
   "description": "Electron wrapper for chat.literotica.com",
   "homepage": "https://chat.literotica.com",
   "author": {
@@ -31,6 +31,7 @@
       "main.js",
       "preload.js",
       "logger.js",
+      "bosh-filter.js",
       "logstore.js",
       "media-parse.js",
       "link-meta.js",

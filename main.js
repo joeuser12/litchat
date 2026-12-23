@@ -188,6 +188,7 @@ function releaseInstance() {
 app.on('will-quit', releaseInstance);
 
 const { extractMessages, writeMessages, unescapeXml } = require('./logger');
+const { isBoshRequest, isLiteroticaUrl } = require('./bosh-filter');
 const { messagesWithPeer, rewriteLogs, msgSig, peerName, roomOf, withoutLoggedReplays } = require('./logstore');
 const { parsePhotoBody } = require('./media-parse');
 const { loadWatchList, saveWatchList } = require('./watch');
@@ -6384,6 +6385,12 @@ function attachBOSHLogger() {
     return true;
   }
 
+  // requestIds of the chat's own BOSH requests, judged as each request is sent
+  // (see bosh-filter.js). Nothing else the page loads is read. This used to go
+  // by the response's MIME type alone, which is whatever the answering server
+  // says, so a file from someone else's server (an image linked in a DM, say)
+  // was parsed as chat traffic.
+  const boshRequests = new Set();
   // Track requestIds so we can fetch POST bodies for outgoing messages
   const pendingRequests = new Map();
   // Response requestIds awaiting their body. We fetch the body on
@@ -6443,8 +6450,17 @@ function attachBOSHLogger() {
 
   dbg.on('message', async (_e, method, params) => {
     if (method === 'Network.requestWillBeSent') {
-      const { requestId, request, wallTime } = params;
-      if (request.method === 'POST' && request.postData) {
+      const { requestId, request, wallTime, type } = params;
+      // This fires again, under the same requestId, each time a request is
+      // redirected, with the URL it is now going to: one that leaves Literotica
+      // stops being tracked here.
+      if (!isBoshRequest({ url: request.url, method: request.method, type })) {
+        boshRequests.delete(requestId);
+        pendingRequests.delete(requestId);
+        return;
+      }
+      boshRequests.add(requestId);
+      if (request.postData) {
         // Stamp sent messages with the moment the request left, not when its
         // BOSH response eventually came back: the server holds the request that
         // carries an outgoing stanza until it has inbound data for us (or `wait`
@@ -6458,6 +6474,7 @@ function attachBOSHLogger() {
     }
 
     if (method === 'Network.loadingFailed') {
+      boshRequests.delete(params.requestId);
       pendingRequests.delete(params.requestId);
       pendingBodies.delete(params.requestId);
       responseArrival.delete(params.requestId);
@@ -6465,8 +6482,11 @@ function attachBOSHLogger() {
 
     if (method === 'Network.responseReceived') {
       const { requestId, response } = params;
+      // Only a request recognised as BOSH when it was sent is read at all, and
+      // then only if the answer also came from Literotica.
+      if (!boshRequests.delete(requestId)) return;
       const ct = response.mimeType || '';
-      if (!ct.includes('xml') && !ct.includes('html')) {
+      if (!isLiteroticaUrl(response.url) || (!ct.includes('xml') && !ct.includes('html'))) {
         pendingRequests.delete(requestId);
         return;
       }
@@ -6520,6 +6540,7 @@ function attachBOSHLogger() {
   // which silently stopped all logging for the rest of the session. Clear
   // in-flight state, warn, and reattach once DevTools closes so we resume.
   dbg.on('detach', (_e, reason) => {
+    boshRequests.clear();
     pendingRequests.clear();
     pendingBodies.clear();
     responseArrival.clear();
