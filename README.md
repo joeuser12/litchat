@@ -135,11 +135,11 @@ Images uploaded to or linked from picpub.art, the photo service the app shares p
 
 **Link windows.** A link you open in the app opens in its own window. Literotica pages use the chat's session, so you stay logged in. Any other site gets a separate session that is kept only in memory and cleared when the app quits, never sees the chat's cookies, and is not granted camera, microphone, location or notification access. A window stays in its session: following a link or redirect from one kind of site to the other opens a new window.
 
-**Photo sharing.** Sending a photo uploads it to picpub.art. Small thumbnails of photos shared through picpub.art are kept in `thumbs/` in your profile folder, so the photo gallery can show them after the album expires.
+**Photo sharing.** Sending a photo or video uploads it to picpub.art. Before it is sent, the app removes the hidden details stored in the file: the location, the camera make and model, the time it was taken, editing software, comments and embedded thumbnails. The picture itself is not changed. This works for JPEG, PNG, GIF and WebP pictures and for MP4 and MOV videos; any other kind of file is refused instead of being sent as it is. Small thumbnails of photos shared through picpub.art are kept in `thumbs/` in your profile folder, so the photo gallery can show them after the album expires.
 
 **Story search.** Searching from the toolbar sends your search to stories.picpub.art.
 
-**Updates.** The installed Windows app and the Linux AppImage check GitHub for a new release at startup and every four hours, and download it when there is one. The portable Windows build and the macOS build never check on their own.
+**Updates.** Packaged builds check GitHub for a new release at startup and every four hours. With several profiles open, only one of them checks. The installed Windows app and the Linux AppImage download the new version when there is one. The portable Windows build and the macOS build cannot update themselves: they only check, and tell you once about each new version.
 
 **Away replies from a language model.** Only if you set the away message to `llama-server:…` or `openrouter:…`. Then each private message that arrives while you are away is sent, with your recent conversation with that person, to the llama-server address you gave or to openrouter.ai (with the key from `openrouter.key` in your profile folder).
 
