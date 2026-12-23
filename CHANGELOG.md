@@ -50,9 +50,10 @@ Versions before 0.9.0 are not listed here; see the [tags](https://github.com/joe
 - **Limits on what the chat page can ask of the app.** The chat page can no longer make Lit Chat
   hold an unlimited amount of upload data in memory, save something other than a small picture as
   a photo thumbnail, or flood `page-errors.log`.
-- **Updated Electron to 43.10.1.** Lit Chat was still on the first Electron 43 release, which has
-  since had a dozen security fixes. The auto-updater was updated too, and it now handles redirects
-  and its download cache more safely.
+- **Updated Electron from 43.1 to 45.8.** Lit Chat was still on the first Electron 43 release,
+  which has since had a dozen security fixes, and Electron 43 stops getting fixes on 5 January
+  2027. The auto-updater was updated too, and it now handles redirects and its download cache
+  more safely.
 - **Hardened the packaged app.** Lit Chat now ignores settings that could make it run other code at
   start-up, such as ELECTRON_RUN_AS_NODE, NODE_OPTIONS and --inspect, and it only loads its own
   bundled code.
@@ -92,6 +93,8 @@ Versions before 0.9.0 are not listed here; see the [tags](https://github.com/joe
   title.
 
 ### Changed
+- **Lit Chat now needs macOS 13 (Ventura) or later.** The new Electron no longer runs on
+  macOS 12. On macOS 12, stay on Lit Chat 0.9.36. Windows and Linux are not affected.
 - **Away replies have overall limits.** One fixed reply per person (even from another room), at most
   25 replies per person and 60 an hour in total, a few seconds apart. Replies written by a language
   model are kept to one short line.
