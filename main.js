@@ -187,7 +187,7 @@ function releaseInstance() {
 }
 app.on('will-quit', releaseInstance);
 
-const { extractMessages, writeMessages, unescapeXml } = require('./logger');
+const { extractMessages, extractPresence: parsePresence, writeMessages } = require('./logger');
 const { isBoshRequest, isLiteroticaUrl } = require('./bosh-filter');
 const { messagesWithPeer, rewriteLogs, msgSig, peerName, roomOf, withoutLoggedReplays } = require('./logstore');
 const { parsePhotoBody } = require('./media-parse');
@@ -199,7 +199,9 @@ const { friendlyFetchError } = require('./friendly-error');
 const stories = require('./stories-api');
 const { parseLinkMeta } = require('./link-meta');
 const { isPreviewableUrl, resolvesToPublic } = require('./preview-guard');
-const { initialHistory, addToHistory, modelMessages, buildLlamaPrompt, replyDelay, MAX_REPLIES: MAX_AWAY_REPLIES } = require('./away-reply');
+const { markupBody, plainTitle, createNotifyLimiter, takeNotification, foldedSummary, summaryNotification } = require('./notify-guard');
+const { initialHistory, addToHistory, modelMessages, llamaChatMessages, replyDelay, MAX_REPLIES: MAX_AWAY_REPLIES,
+  cleanReply, createReplyLimits, canTrack, reserveReply, MAX_PEOPLE: MAX_AWAY_PEOPLE, MAX_REPLY_TOKENS, MAX_LOCAL_TOKENS } = require('./away-reply');
 const updaterPolicy = require('./updater-policy');
 
 const USER_CSS        = path.join(PROFILE_DIR, 'user.css');
@@ -288,7 +290,7 @@ const isIgnored = nick => ignoreList.has(normNick(nick));
 let onlineWatched = new Map();             // watched nick → Set of rooms we can see them in (this page load)
 let presenceNotifyReady = false;           // false during startup roster flood
 const joinedRooms = new Set();             // rooms whose own-join presence arrived this page load
-let awayRepliedTo = new Set();             // JIDs already sent an away-reply this away session
+let awayLimits = createReplyLimits();      // away-reply limits across senders, this away session
 
 const ROOM_IDLE_MS        = 5 * 60 * 1000;  // 5-minute idle window for room notifications
 const KEYWORD_COOLDOWN_MS = 60 * 1000;      // min gap between keyword alerts for the same room
@@ -458,21 +460,61 @@ async function notifyDMs(messages) {
     if (activePaneJid && paneJidOf(m.from) === activePaneJid) continue;
     const nick = nickOf(m.from);
     const room = pmRoomOf(m.from);
-    sendNotification({
-      title: room ? `DM from ${nick} (${room})` : `DM from ${nick}`,
-      body: (m.body || '').length > 120 ? m.body.slice(0, 120) + '…' : (m.body || ''),
-    });
-    if (settings.prefs?.away && m.from && m.body) {
+    if (takeNotification(dmNotifyLimit, nick, Date.now())) {
+      sendNotification({
+        title: room ? `DM from ${nick} (${room})` : `DM from ${nick}`,
+        body: (m.body || '').length > 120 ? m.body.slice(0, 120) + '…' : (m.body || ''),
+      });
+    } else {
+      scheduleDmSummary();
+    }
+    // Only a message that arrived live is answered, not one delivered late
+    // (offline storage, delay-stamped) or in the login flood before
+    // presenceNotifyReady.
+    if (settings.prefs?.away && m.from && m.body && !m.delayed && presenceNotifyReady) {
       const awayMsg = settings.prefs.awayMessage || "I'm currently away.";
       if (awayMsg.startsWith('llama-server:') || awayMsg.startsWith('openrouter:')) {
         queueLlmAwayReply(m.from, m.body);
-      } else if (!awayRepliedTo.has(m.from)) {
-        // Static reply — one per sender
-        awayRepliedTo.add(m.from);
-        sendAwayReply(m.from, awayMsg);
+      } else {
+        queueStaticAwayReply(m.from, awayMsg);
       }
     }
   }
+}
+
+// DM notifications past the rate limit are shown as one summary when the
+// limiter's window ends (see notify-guard.js).
+const dmNotifyLimit = createNotifyLimiter();
+let dmSummaryTimer = null;
+function scheduleDmSummary() {
+  if (dmSummaryTimer) return;
+  dmSummaryTimer = setTimeout(() => {
+    dmSummaryTimer = null;
+    const summary = foldedSummary(dmNotifyLimit, Date.now());
+    if (summary) sendNotification(summaryNotification(summary));
+  }, dmNotifyLimit.windowMs);
+}
+
+// The person an away reply goes to: their nick, the same through any room or
+// resource (see away-reply.js).
+const awayPerson = jid => normNick(nickOf(jid));
+
+function awayLimitReached(who) {
+  if (awayLimits.logged) return;
+  awayLimits.logged = true;
+  console.warn('[away] reply limit reached (first refused:', who + ')');
+}
+
+// Static reply: one per person, within the limits across senders.
+function queueStaticAwayReply(toJid, msg) {
+  const person = awayPerson(toJid);
+  if (awayLimits.people.has(person)) return;
+  const wait = reserveReply(awayLimits, person, Date.now());
+  if (wait === null) { awayLimitReached(toJid); return; }
+  const limits = awayLimits;
+  setTimeout(() => {
+    if (settings.prefs?.away && awayLimits === limits) sendAwayReply(toJid, msg);
+  }, wait);
 }
 
 function sendAwayReply(toJid, msg) {
@@ -555,18 +597,19 @@ async function detectLlamaArch(endpoint) {
 // that sender's replies stuck behind it forever.
 const LLM_TIMEOUT_MS = 120_000;
 
+// The OpenAI-style chat endpoint: llama-server applies the model's own chat
+// template to role-tagged messages, so nothing in a DM can pose as another turn.
 async function callLlamaServer(endpoint, messages) {
   const http = require('http');
   const arch = await detectLlamaArch(endpoint);
-  const prompt = buildLlamaPrompt(arch, messages);
   const body = JSON.stringify({
-    prompt,
+    messages: llamaChatMessages(arch, messages),
     stream: false,
-    n_predict: 1024,
-    stop: ['<|im_end|>', '<|endoftext|>', '<end_of_turn>'],
+    max_tokens: MAX_LOCAL_TOKENS,
+    ...(arch === 'qwen3' ? { chat_template_kwargs: { enable_thinking: false } } : {}),
   });
   const opts = {
-    path: '/completion',
+    path: '/v1/chat/completions',
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
     ...(endpoint.socketPath
@@ -580,7 +623,7 @@ async function callLlamaServer(endpoint, messages) {
       res.on('end', () => {
         try {
           const parsed = JSON.parse(data);
-          const reply = (parsed.content || '').replace(/<think>[\s\S]*?<\/think>\s*/g, '').trim();
+          const reply = cleanReply(parsed.choices?.[0]?.message?.content);
           if (!reply) console.error('[away/llama] unexpected response:', JSON.stringify(parsed).slice(0, 300));
           resolve(reply || '');
         } catch (e) { reject(e); }
@@ -600,7 +643,7 @@ function loadOpenRouterKey() {
 
 async function callOpenRouter(model, apiKey, messages) {
   const https = require('https');
-  const body = JSON.stringify({ model, messages, stream: false });
+  const body = JSON.stringify({ model, messages, stream: false, max_tokens: MAX_REPLY_TOKENS });
   const opts = {
     hostname: 'openrouter.ai',
     path: '/api/v1/chat/completions',
@@ -620,7 +663,7 @@ async function callOpenRouter(model, apiKey, messages) {
       res.on('end', () => {
         try {
           const parsed = JSON.parse(data);
-          const reply = parsed.choices?.[0]?.message?.content?.trim() || '';
+          const reply = cleanReply(parsed.choices?.[0]?.message?.content);
           if (!reply) console.error('[away/openrouter] unexpected response:', JSON.stringify(parsed).slice(0, 300));
           resolve(reply);
         } catch (e) { reject(e); }
@@ -650,6 +693,10 @@ function loadDMHistory(toJid) {
 function queueLlmAwayReply(toJid, userText) {
   let st = awayConversations.get(toJid);
   if (!st) {
+    if (awayConversations.size >= MAX_AWAY_PEOPLE || !canTrack(awayLimits, awayPerson(toJid))) {
+      awayLimitReached(toJid);
+      return;
+    }
     st = { history: initialHistory(loadDMHistory(toJid), userText), inFlight: false, timer: null, lastReplyAt: 0, replies: 0 };
     awayConversations.set(toJid, st);
   }
@@ -658,14 +705,18 @@ function queueLlmAwayReply(toJid, userText) {
 }
 
 function scheduleLlmAwayReply(toJid, st) {
-  const delay = replyDelay(st, Date.now());
-  if (delay === null) {
+  const now = Date.now();
+  const pace = replyDelay(st, now);
+  if (pace === null) {
     if (st.replies >= MAX_AWAY_REPLIES && !st.capLogged) {
       st.capLogged = true;
       console.warn('[away] reply limit reached for', toJid);
     }
     return;
   }
+  // The limits across senders: per person, in total, and spaced out.
+  const delay = reserveReply(awayLimits, awayPerson(toJid), now, now + pace);
+  if (delay === null) { awayLimitReached(toJid); return; }
   st.timer = setTimeout(() => {
     st.timer = null;
     runLlmAwayReply(toJid, st).catch(e => console.error('[away] error:', e.message));
@@ -724,26 +775,10 @@ function unescapeJid(jid) {
     .replace(/\\5c/g, '\\');
 }
 
-// Extracts presence stanzas from a BOSH XML body.
-// Parses full elements so we can detect MUC self-join reflections (status code 110).
+// Presence stanzas of a BOSH XML body (parsed structurally in logger.js), with
+// the lowercased nick each one is about. isSelf marks a MUC self-join reflection.
 function extractPresence(xml) {
-  const out = [];
-  // Match full presence elements (self-closing or with body)
-  const re = /<presence\b([^>]*?)(?:\/\s*>|>([\s\S]*?)<\/presence>)/g;
-  let m;
-  while ((m = re.exec(xml)) !== null) {
-    const attrs = m[1];
-    const inner = m[2] || '';
-    const rawFrom = (attrs.match(/\bfrom=["']([^"']+)["']/) || [])[1];
-    const from = rawFrom && unescapeXml(rawFrom);   // attribute values arrive XML-escaped
-    const type = (attrs.match(/\btype=["']([^"']+)["']/) || [])[1] || 'available';
-    if (from && (type === 'available' || type === 'unavailable')) {
-      // status code 110 = MUC server reflecting our own join back to us
-      const isSelf = /code=["']110["']/.test(inner);
-      out.push({ nick: nickOf(from).toLowerCase(), from, type, isSelf });
-    }
-  }
-  return out;
+  return parsePresence(xml).map(p => ({ nick: nickOf(p.from).toLowerCase(), ...p }));
 }
 
 // Unescaped room JID of a MUC presence's from ("room@conference…/Nick").
@@ -4104,7 +4139,7 @@ ipcMain.on('ui:openLitProfile', () => openLinkWindow('https://www.literotica.com
 ipcMain.handle('prefs:toggleAway', () => {
   if (!settings.prefs) settings.prefs = {};
   settings.prefs.away = !settings.prefs.away;
-  if (!settings.prefs.away) { awayRepliedTo.clear(); awayConversations.clear(); }
+  if (!settings.prefs.away) { awayLimits = createReplyLimits(); awayConversations.clear(); }
   saveSettings();
   createAppMenu();
   updateTray();
@@ -4444,7 +4479,9 @@ function sendNotification({ title, body }) {
     const env = Object.assign({}, process.env);
     // '--' ends the options: title and body are remote text, and a DM of "--help"
     // or "-w" was parsed as an option (no notification, or one that blocks).
-    execFile('notify-send', ['--app-name=Lit Chat', '--', title, body], { env }, err => {
+    // The body is read as markup by most daemons, so it is escaped (and the
+    // title kept free of markup characters): see notify-guard.js.
+    execFile('notify-send', ['--app-name=Lit Chat', '--', plainTitle(title), markupBody(body)], { env }, err => {
       if (err) {
         // notify-send failed — fall back to Electron
         if (Notification.isSupported()) {
@@ -4779,7 +4816,7 @@ function createAppMenu() {
             if (!settings.prefs) settings.prefs = {};
             settings.prefs.away = menuItem.checked;
             saveSettings();
-            if (!menuItem.checked) { awayRepliedTo.clear(); awayConversations.clear(); }
+            if (!menuItem.checked) { awayLimits = createReplyLimits(); awayConversations.clear(); }
             createAppMenu();
             updateTray();
             if (win && !win.isDestroyed())
@@ -5098,7 +5135,7 @@ function updateTray() {
       click: () => {
         if (!settings.prefs) settings.prefs = {};
         settings.prefs.away = !settings.prefs.away;
-        if (!settings.prefs.away) { awayRepliedTo.clear(); awayConversations.clear(); }
+        if (!settings.prefs.away) { awayLimits = createReplyLimits(); awayConversations.clear(); }
         saveSettings();
         createAppMenu();
         updateTray();
