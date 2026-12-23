@@ -43,6 +43,7 @@
       "friendly-error.js",
       "notes.js",
       "watch.js",
+      "safe-file.js",
       "log-viewer.html",
       "log-viewer-preload.js",
       "rooms.html",

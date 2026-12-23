@@ -3,29 +3,8 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
-// Writes through a temp file and a rename, so a crash or power cut mid-write
-// leaves the previous file intact instead of a truncated one.
-function writeFileAtomic(file, data) {
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
-}
-
-// Reads a JSON file. Missing → null. Unreadable or corrupt → the file is kept as
-// <file>.corrupt-<time> (so the next save can't destroy what's left of it), the
-// problem is recorded in damagedFiles, and null is returned.
-const damagedFiles = [];
-function readJsonFile(file) {
-  let text;
-  try { text = fs.readFileSync(file, 'utf8'); }
-  catch (e) { if (e.code === 'ENOENT') return null; text = null; }
-  try { if (text !== null) return JSON.parse(text); } catch {}
-  const backup = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-  try { fs.copyFileSync(file, backup); } catch {}
-  damagedFiles.push({ file, backup });
-  console.error('[settings] could not read', file, '— kept a copy as', backup);
-  return null;
-}
+// Atomic saves, and JSON loads that keep a damaged file aside (see safe-file.js).
+const { writeFileAtomic, readJsonFile, damagedFiles } = require('./safe-file');
 
 // ── Profile system ─────────────────────────────────────────────────────────
 // Must run before any other requires so logger/watch/notes inherit LIT_USERDATA.
@@ -189,7 +168,8 @@ app.on('will-quit', releaseInstance);
 
 const { extractMessages, writeMessages, unescapeXml } = require('./logger');
 const { isBoshRequest, isLiteroticaUrl } = require('./bosh-filter');
-const { messagesWithPeer, rewriteLogs, msgSig, peerName, roomOf, withoutLoggedReplays } = require('./logstore');
+const { messagesWithPeer, warmPeerIndex, rewriteLogs, deleteBySig, peerName, roomOf, withoutLoggedReplays } = require('./logstore');
+warmPeerIndex();   // indexes the private messages in the background (see logstore.js)
 const { parsePhotoBody } = require('./media-parse');
 const { loadWatchList, saveWatchList } = require('./watch');
 const { loadIgnoreList, saveIgnoreList, addTo: addIgnore, removeFrom: removeIgnore, normNick } = require('./ignore');
@@ -262,16 +242,16 @@ function saveSettings() {
 const settings = loadSettings();
 
 // photo-meta: maps image hash → { nativeUrl } for linked images so thumbnails survive album expiry
-let photoMeta = {};
-try { photoMeta = JSON.parse(fs.readFileSync(PHOTO_META_FILE, 'utf8')); } catch {}
+let photoMeta = readJsonFile(PHOTO_META_FILE, v => !!v && typeof v === 'object' && !Array.isArray(v)) || {};
 function savePhotoMeta() {
-  try { fs.writeFileSync(PHOTO_META_FILE, JSON.stringify(photoMeta)); } catch {}
+  try { writeFileAtomic(PHOTO_META_FILE, JSON.stringify(photoMeta)); } catch {}
 }
 let cssKeys = []; // keys returned by insertCSS; needed to remove on theme change
 
 let watchList = loadWatchList();           // Set of lowercased nicks to watch
 let ignoreList = loadIgnoreList();         // Map lowercased nick → display name (see ignore.js)
 let peerCaps   = loadCaps();               // Map lowercased nick → { name, version, lastSeen } (see caps.js)
+require('./notes').loadNotes();            // read here only so a damaged notes file is reported at startup
 // Lists saved before v0.9.29 can name people who don't run LitChat: a bounced
 // hello was recorded as theirs (see onMessage in injectCaps), and a listed peer
 // is never greeted again, so a wrong entry stayed wrong. Nothing tells those
@@ -4143,8 +4123,7 @@ const PICPUB_CHECK_BUDGET_MS = 3000;  // max total wait before history renders r
 // The log viewer's deletes (see rewriteLogs for why they run here).
 ipcMain.handle('logs:deleteMessages', (_e, sigs) => {
   if (!Array.isArray(sigs)) return false;
-  const sigSet = new Set(sigs.filter(x => typeof x === 'string'));
-  rewriteLogs(m => !sigSet.has(msgSig(m)));
+  deleteBySig(sigs);
   return true;
 });
 ipcMain.handle('logs:deleteGroup', (_e, username, room) => {
@@ -4167,6 +4146,7 @@ function fromChatPage(e) {
 
 ipcMain.handle('logs:dmHistory', async (e, username) => {
   if (!fromChatPage(e)) return [];
+  await warmPeerIndex();
   const msgs = messagesWithPeer(username);
   const now = Date.now() / 1000;
   const photoRe = /\u{1F4F7} View photo: https:\/\/picpub\.art\/v\/([a-f0-9]+)(?:\?[^#\s"'<>]*)?#(\w+(?:\.\w+)*)/u;
@@ -5598,6 +5578,7 @@ ipcMain.handle('links:preview', async (_e, url) => {
 
 ipcMain.handle('logs:dmPhotos', async (e, username) => {
   if (!fromChatPage(e)) return [];
+  await warmPeerIndex();
   const seen = new Set();
   const photos = [];
   for (const m of messagesWithPeer(username)) {
@@ -6612,7 +6593,7 @@ Promise.all([app.whenReady(), instanceClaim]).then(([, isPrimary]) => {
   setupAutoUpdater();
   pruneStaleState();
 
-  // A damaged settings.json or profiles.json was replaced by defaults at startup.
+  // A damaged settings, profiles, list or notes file was replaced by defaults at startup.
   if (damagedFiles.length) {
     require('electron').dialog.showMessageBox({
       type: 'warning',

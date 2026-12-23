@@ -5,6 +5,7 @@
 // applies everywhere: every room, private messages, notifications.
 const fs = require('fs');
 const path = require('path');
+const { writeFileAtomic, readJsonFile } = require('./safe-file');
 
 const IGNORE_FILE = path.join(process.env.LIT_USERDATA || __dirname, 'ignorelist.json');
 
@@ -15,15 +16,15 @@ function normNick(s) {
 // Map of lowercased nick → the name as it was first given (for display).
 function loadIgnoreList(file = IGNORE_FILE) {
   const map = new Map();
-  try {
-    for (const name of JSON.parse(fs.readFileSync(file, 'utf8'))) addTo(map, name);
-  } catch { /* missing or unreadable → empty list */ }
+  // Missing → empty list. Damaged → also empty, but a copy is kept aside first
+  // (see readJsonFile), so the next save doesn't destroy the old list.
+  for (const name of readJsonFile(file, Array.isArray) || []) addTo(map, name);
   return map;
 }
 
 function saveIgnoreList(map, file = IGNORE_FILE) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify([...map.values()].sort((a, b) => a.localeCompare(b)), null, 2));
+  writeFileAtomic(file, JSON.stringify([...map.values()].sort((a, b) => a.localeCompare(b)), null, 2));
 }
 
 // Both return true when the list actually changed.
