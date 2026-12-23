@@ -187,7 +187,7 @@ function releaseInstance() {
 }
 app.on('will-quit', releaseInstance);
 
-const { extractMessages, writeMessages, unescapeXml } = require('./logger');
+const { extractMessages, extractPresence: parsePresence, writeMessages } = require('./logger');
 const { isBoshRequest, isLiteroticaUrl } = require('./bosh-filter');
 const { messagesWithPeer, rewriteLogs, msgSig, peerName, roomOf, withoutLoggedReplays } = require('./logstore');
 const { parsePhotoBody } = require('./media-parse');
@@ -721,26 +721,10 @@ function unescapeJid(jid) {
     .replace(/\\5c/g, '\\');
 }
 
-// Extracts presence stanzas from a BOSH XML body.
-// Parses full elements so we can detect MUC self-join reflections (status code 110).
+// Presence stanzas of a BOSH XML body (parsed structurally in logger.js), with
+// the lowercased nick each one is about. isSelf marks a MUC self-join reflection.
 function extractPresence(xml) {
-  const out = [];
-  // Match full presence elements (self-closing or with body)
-  const re = /<presence\b([^>]*?)(?:\/\s*>|>([\s\S]*?)<\/presence>)/g;
-  let m;
-  while ((m = re.exec(xml)) !== null) {
-    const attrs = m[1];
-    const inner = m[2] || '';
-    const rawFrom = (attrs.match(/\bfrom=["']([^"']+)["']/) || [])[1];
-    const from = rawFrom && unescapeXml(rawFrom);   // attribute values arrive XML-escaped
-    const type = (attrs.match(/\btype=["']([^"']+)["']/) || [])[1] || 'available';
-    if (from && (type === 'available' || type === 'unavailable')) {
-      // status code 110 = MUC server reflecting our own join back to us
-      const isSelf = /code=["']110["']/.test(inner);
-      out.push({ nick: nickOf(from).toLowerCase(), from, type, isSelf });
-    }
-  }
-  return out;
+  return parsePresence(xml).map(p => ({ nick: nickOf(p.from).toLowerCase(), ...p }));
 }
 
 // Unescaped room JID of a MUC presence's from ("room@conference…/Nick").
