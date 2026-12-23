@@ -189,6 +189,10 @@ app.on('will-quit', releaseInstance);
 
 const { extractMessages, writeMessages, unescapeXml } = require('./logger');
 const { isBoshRequest, isLiteroticaUrl } = require('./bosh-filter');
+const { isChatUrl, hasOrigin, AUTH_ORIGIN, WWW_ORIGIN } = require('./origins');
+const { isPermissionAllowed } = require('./permissions');
+const { guardLocalWindow, isFromLocalPage } = require('./local-window');
+const { MAX_HIDDEN_ROOMS, isRoomJid, sanitizePageError, createRateLimiter } = require('./page-input');
 const { messagesWithPeer, rewriteLogs, msgSig, peerName, roomOf, withoutLoggedReplays } = require('./logstore');
 const { parsePhotoBody } = require('./media-parse');
 const { loadWatchList, saveWatchList } = require('./watch');
@@ -965,7 +969,7 @@ function createWindow() {
     // on www.literotica.com; bring the window back to the chat.
     try {
       const here = new URL(win.webContents.getURL());
-      if (here.hostname === 'www.literotica.com' && !here.pathname.startsWith('/authenticate')) {
+      if (here.origin === WWW_ORIGIN && !here.pathname.startsWith('/authenticate')) {
         win.loadURL(CHAT_URL).catch(() => {});
         return;
       }
@@ -1046,7 +1050,7 @@ function createWindow() {
         return a ? a.href : null;
       })()`).catch(() => null);
       let target = null;
-      try { if (enterHref && new URL(enterHref).hostname === 'chat.literotica.com') target = enterHref; } catch {}
+      if (enterHref && isChatUrl(enterHref)) target = enterHref;
       const landingUrl = win.webContents.getURL();   // a delayed try only runs if the user is still here
       if (target) {
         const delay = autoEnters === 0 ? 0 : 30_000;
@@ -1216,14 +1220,13 @@ function createWindow() {
   });
   win.webContents.on('will-navigate', (e, url) => {
     try {
-      const u = new URL(url);
-      if (u.hostname === 'chat.literotica.com') return;
+      if (isChatUrl(url)) return;
       // Logging in: the site's script normally logs in with a fetch() to
       // auth.literotica.com, but if it doesn't take over, the landing page's form
       // POSTs there as a navigation. Diverting that into a link window would load
       // the URL without the form data, so let it through, and only outside the
       // chat itself: a literotica link clicked in a room still opens its own window.
-      if (u.hostname === 'auth.literotica.com' && !isInChat()) return;
+      if (hasOrigin(url, AUTH_ORIGIN) && !isInChat()) return;
       e.preventDefault();
       openLinkWindow(url);
     } catch { e.preventDefault(); }
@@ -1293,8 +1296,8 @@ function injectDialogTheme(wc) {
 // True while the main window shows the chat itself (not the landing or login page).
 function isInChat() {
   try {
-    const u = new URL(win.webContents.getURL());
-    return u.hostname === 'chat.literotica.com' && u.pathname.startsWith('/chat');
+    const here = win.webContents.getURL();
+    return isChatUrl(here) && new URL(here).pathname.startsWith('/chat');
   } catch { return false; }
 }
 
@@ -1333,14 +1336,18 @@ function openLogViewer() {
       preload: path.join(__dirname, 'log-viewer-preload.js'),
     },
   });
+  // Links in logged messages open as link windows; the window itself stays put.
+  guardLocalWindow(logWin.webContents, { file: 'log-viewer.html', openLink: openLinkWindow });
   logWin.loadFile('log-viewer.html');
   logWin.webContents.once('did-finish-load', () => injectDialogTheme(logWin.webContents));
-  logWin.webContents.setWindowOpenHandler(({ url }) => {
-    openLinkWindow(url);
-    return { action: 'deny' };
-  });
   logWin.on('closed', () => { logWin = null; });
 }
+
+// The IPC calls behind each of the app's own windows answer only that window's page.
+const liveContents = (w) => (w && !w.isDestroyed() ? w.webContents : null);
+const fromLogViewer = (e) => isFromLocalPage(e, liveContents(logWin), 'log-viewer.html');
+const fromRoomManager = (e) => isFromLocalPage(e, liveContents(roomWin), 'rooms.html');
+const fromStoriesWindow = (e) => isFromLocalPage(e, liveContents(storiesWin), 'stories.html');
 
 async function savePageSource() {
   fs.mkdirSync(SOURCE_DIR, { recursive: true });
@@ -3917,7 +3924,6 @@ function openStoriesWindow(opts = {}) {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
       webviewTag: true,
       preload: path.join(__dirname, 'stories-preload.js'),
     },
@@ -3942,8 +3948,7 @@ function openStoriesWindow(opts = {}) {
     });
   });
   // The Stories page itself never navigates; links in it open as link windows.
-  wc.on('will-navigate', (e, u) => { e.preventDefault(); openLinkWindow(u); });
-  wc.setWindowOpenHandler(({ url: u }) => { openLinkWindow(u); return { action: 'deny' }; });
+  guardLocalWindow(wc, { file: 'stories.html', openLink: openLinkWindow, webviews: true });
   wc.on('context-menu', (_e, params) => {
     const template = buildChatContextMenu(params, { copyText: (t) => clipboard.writeText(t) });
     if (template.length) Menu.buildFromTemplate(template).popup({ window: storiesWin });
@@ -3982,7 +3987,8 @@ ipcMain.on('ui:openStories', async () => {
   openStoriesWindow(stories.storyOptsForRoom(await activeRoomName(), loadRoomMap()));
 });
 
-ipcMain.handle('stories:search', async (_e, opts) => {
+ipcMain.handle('stories:search', async (e, opts) => {
+  if (!fromStoriesWindow(e)) return { error: 'not allowed from this page' };
   try {
     return stories.normalizeResponse(await storiesFetchJson(stories.buildSearchUrl(opts || {})));
   } catch (e) {
@@ -3991,7 +3997,8 @@ ipcMain.handle('stories:search', async (_e, opts) => {
 });
 
 let storyCategories = null; // fetched once per session
-ipcMain.handle('stories:categories', async () => {
+ipcMain.handle('stories:categories', async (e) => {
+  if (!fromStoriesWindow(e)) return [];
   if (storyCategories) return storyCategories;
   try {
     const json = await storiesFetchJson(stories.categoriesUrl());
@@ -4011,16 +4018,16 @@ function openRoomManager() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
       preload: path.join(__dirname, 'rooms-preload.js'),
     },
   });
+  guardLocalWindow(roomWin.webContents, { file: 'rooms.html' });
   roomWin.loadFile('rooms.html');
   roomWin.webContents.once('did-finish-load', () => injectDialogTheme(roomWin.webContents));
   roomWin.on('closed', () => { roomWin = null; });
 }
 
-ipcMain.handle('rooms:list', () => withRoomPanel(async () => {
+ipcMain.handle('rooms:list', (e) => fromRoomManager(e) ? withRoomPanel(async () => {
   try {
     // Open the room panel invisibly, read the list, close it again. If the
     // user has the native panel open themselves, read it and leave it alone.
@@ -4054,9 +4061,9 @@ ipcMain.handle('rooms:list', () => withRoomPanel(async () => {
       })
     `);
   } catch { return []; }
-}, []));
+}, []) : []);
 
-ipcMain.on('rooms:join',  (_e, jid) => { restoreMainWindow(); joinRoom(jid); });
+ipcMain.on('rooms:join',  (e, jid) => { if (!fromRoomManager(e)) return; restoreMainWindow(); joinRoom(jid); });
 ipcMain.on('ui:openRooms', () => openRoomManager());
 
 // Errors caught in the chat page (see injectStanzaGuard), appended to
@@ -4068,9 +4075,15 @@ const PAGE_ERRORS_FILE = path.join(PROFILE_DIR, 'page-errors.log');
 // of the repeats in between, and the writes are asynchronous and in order.
 const pageErrorsSeen = new Map();   // "what|error" → { last, repeats }
 let pageErrorWrites = Promise.resolve();
-ipcMain.on('page:error', (_e, info) => {
+// The page is remote content: reports are checked from the right page, bounded in
+// size and shape (page-input.js), and at most 30 a minute are written.
+const pageErrorRate = createRateLimiter(30, 60_000);
+ipcMain.on('page:error', (e, raw) => {
   try {
-    const key = `${info?.what}|${info?.error}`;
+    if (!fromChatPage(e)) return;
+    const info = sanitizePageError(raw);
+    if (!info) return;
+    const key = `${info.what}|${info.error}`;
     const now = Date.now();
     const seen = pageErrorsSeen.get(key);
     if (seen && now - seen.last < 60_000) { seen.repeats++; return; }
@@ -4078,6 +4091,7 @@ ipcMain.on('page:error', (_e, info) => {
     pageErrorsSeen.delete(key);
     pageErrorsSeen.set(key, { last: now, repeats: 0 });
     if (pageErrorsSeen.size > 200) pageErrorsSeen.delete(pageErrorsSeen.keys().next().value);
+    if (!pageErrorRate()) return;
     appendErrorLog({ ...info, ...(repeats ? { repeatsInLastMinute: repeats } : {}) });
   } catch { /* logging must never break the app */ }
 });
@@ -4125,9 +4139,14 @@ ipcMain.handle('caps:seen', (_e, nick, version) => {
 ipcMain.handle('caps:list', () => [...peerCaps.values()]);
 ipcMain.handle('caps:has', (_e, nick) => hasCap(peerCaps, nick));
 
-ipcMain.handle('status:getHidden', (_e, jid) => !!(settings.hideStatusRooms?.[jid]));
-ipcMain.handle('status:setHidden', (_e, jid, hidden) => {
+ipcMain.handle('status:getHidden', (e, jid) =>
+  fromChatPage(e) && isRoomJid(jid) && Object.hasOwn(settings.hideStatusRooms || {}, jid));
+// Stored in settings.json, so only room JIDs, and a bounded number of them.
+ipcMain.handle('status:setHidden', (e, jid, hidden) => {
+  if (!fromChatPage(e) || !isRoomJid(jid)) return false;
   if (!settings.hideStatusRooms) settings.hideStatusRooms = {};
+  const known = Object.hasOwn(settings.hideStatusRooms, jid);
+  if (hidden && !known && Object.keys(settings.hideStatusRooms).length >= MAX_HIDDEN_ROOMS) return false;
   if (hidden) settings.hideStatusRooms[jid] = true;
   else delete settings.hideStatusRooms[jid];
   saveSettings();
@@ -4141,13 +4160,14 @@ const PICPUB_LIVE_TTL_MS = 10 * 60 * 1000;
 const PICPUB_CHECK_BUDGET_MS = 3000;  // max total wait before history renders regardless
 
 // The log viewer's deletes (see rewriteLogs for why they run here).
-ipcMain.handle('logs:deleteMessages', (_e, sigs) => {
-  if (!Array.isArray(sigs)) return false;
+ipcMain.handle('logs:deleteMessages', (e, sigs) => {
+  if (!fromLogViewer(e) || !Array.isArray(sigs)) return false;
   const sigSet = new Set(sigs.filter(x => typeof x === 'string'));
   rewriteLogs(m => !sigSet.has(msgSig(m)));
   return true;
 });
-ipcMain.handle('logs:deleteGroup', (_e, username, room) => {
+ipcMain.handle('logs:deleteGroup', (e, username, room) => {
+  if (!fromLogViewer(e)) return false;
   if (typeof username !== 'string' || !username || (room !== null && typeof room !== 'string')) return false;
   const target = username.toLowerCase();
   rewriteLogs(m => {
@@ -4159,9 +4179,10 @@ ipcMain.handle('logs:deleteGroup', (_e, username, room) => {
 });
 
 // The IPC calls that hand out DM history or act on our PicPub albums answer only
-// the chat page itself (preload.js exposes them nowhere else either).
+// the chat page itself, in the main window (preload.js exposes them nowhere else
+// either), and only over https (see origins.js).
 function fromChatPage(e) {
-  try { return new URL(e.senderFrame.url).hostname === 'chat.literotica.com'; }
+  try { return !!win && e.sender === win.webContents && isChatUrl(e.senderFrame.url); }
   catch { return false; }
 }
 
@@ -4226,9 +4247,10 @@ ipcMain.handle('logs:dmHistory', async (e, username) => {
   return recent;
 });
 
-ipcMain.handle('rooms:getFavourites', () => settings.favourites ?? {});
+ipcMain.handle('rooms:getFavourites', (e) => fromRoomManager(e) ? (settings.favourites ?? {}) : {});
 
-ipcMain.handle('rooms:setFavourite', (_e, jid, name, val) => {
+ipcMain.handle('rooms:setFavourite', (e, jid, name, val) => {
+  if (!fromRoomManager(e)) return;
   if (!settings.favourites) settings.favourites = {};
   if (val) settings.favourites[jid] = {
     name,
@@ -4240,20 +4262,20 @@ ipcMain.handle('rooms:setFavourite', (_e, jid, name, val) => {
   saveSettings();
 });
 
-ipcMain.handle('rooms:setAutoJoin', (_e, jid, val) => {
-  if (!settings.favourites?.[jid]) return;
+ipcMain.handle('rooms:setAutoJoin', (e, jid, val) => {
+  if (!fromRoomManager(e) || !settings.favourites?.[jid]) return;
   settings.favourites[jid].autoJoin = val;
   saveSettings();
 });
 
-ipcMain.handle('rooms:setNotifyJoin', (_e, jid, val) => {
-  if (!settings.favourites?.[jid]) return;
+ipcMain.handle('rooms:setNotifyJoin', (e, jid, val) => {
+  if (!fromRoomManager(e) || !settings.favourites?.[jid]) return;
   settings.favourites[jid].notifyJoin = val;
   saveSettings();
 });
 
-ipcMain.handle('rooms:setNotifyMessage', (_e, jid, val) => {
-  if (!settings.favourites?.[jid]) return;
+ipcMain.handle('rooms:setNotifyMessage', (e, jid, val) => {
+  if (!fromRoomManager(e) || !settings.favourites?.[jid]) return;
   settings.favourites[jid].notifyMessage = val;
   saveSettings();
 });
@@ -4376,10 +4398,14 @@ function createProfile() {
     },
   });
   dialogWin.setMenu(null);
+  const dialogContents = dialogWin.webContents;
+  guardLocalWindow(dialogContents, { file: 'profile-dialog.html' });
   dialogWin.loadFile('profile-dialog.html');
 
-  const onName = (_e, name) => {
-    if (!name || !name.trim()) return;
+  const onName = (e, name) => {
+    if (!isFromLocalPage(e, dialogContents, 'profile-dialog.html')) return;
+    if (typeof name !== 'string' || !name.trim()) return;
+    ipcMain.removeListener('profile:new-name', onName);   // one profile per dialog
     name = name.trim();
     let id;
     updateProfiles(p => {
@@ -4392,7 +4418,8 @@ function createProfile() {
     createAppMenu();
   };
 
-  ipcMain.once('profile:new-name', onName);
+  // Not once(): a message from anywhere else must not use up the dialog's answer.
+  ipcMain.on('profile:new-name', onName);
   dialogWin.on('closed', () => ipcMain.removeListener('profile:new-name', onName));
 }
 
@@ -4617,8 +4644,8 @@ function unwatchUser(name) {
   pushWatchListToPage();
 }
 
-ipcMain.handle('watch:set', (_e, name, watched) => {
-  if (typeof name !== 'string') return false;
+ipcMain.handle('watch:set', (e, name, watched) => {
+  if (!fromLogViewer(e) || typeof name !== 'string') return false;
   if (watched) watchUser(name); else unwatchUser(name);
   return watchList.has(name.trim().toLowerCase());
 });
@@ -6635,35 +6662,34 @@ Promise.all([app.whenReady(), instanceClaim]).then(([, isPrimary]) => {
 
   const sess = session.fromPartition(PARTITION);
 
-  // Block the site's notification permission — it fires a popup for every room message.
-  // Our own DM/presence notifications go through sendNotification() directly and are unaffected.
-  // Link windows and the story <webview> share this session but show any site someone
-  // links in chat, so outside literotica.com (including frames embedded in the chat
-  // page) only harmless permissions are granted: no camera, microphone, location,
-  // clipboard reading or launching external apps.
-  const isLitOrigin = u => {
-    try { const h = new URL(u).hostname; return h === 'literotica.com' || h.endsWith('.literotica.com'); }
-    catch { return false; }
-  };
-  const ANY_SITE_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock']);
-  // Camera and microphone are refused for every page, literotica.com included: the app
-  // has no use for them, and on macOS a grant here makes the system ask the user for
-  // microphone access. Each refusal is logged (at most once a minute per page) so a
-  // bug report shows which page asked.
+  // Web permissions come from an allowlist (permissions.js): the chat's session
+  // also holds link windows and the story <webview>, which show any site someone
+  // links in chat, and the default session holds the app's own windows. The site's
+  // notifications are refused (it fires a popup for every room message; our own
+  // DM/presence notifications go through sendNotification() and are unaffected),
+  // and so are camera, microphone, screen capture and launching external apps.
+  // Requests, permission checks and device access all get the same answer.
+  // Camera and microphone requests are logged (at most once a minute per page) so a
+  // bug report shows which page asked: on macOS a grant would make the system ask
+  // the user for microphone access.
   const mediaRefusalsLogged = new Map(); // requestingUrl → last logged time
-  sess.setPermissionRequestHandler((webContents, permission, callback, details) => {
-    if (permission === 'notifications') return callback(false);
-    if (permission === 'media') {
-      const url = String(details.requestingUrl || '');
-      const now = Date.now();
-      if (!(now - (mediaRefusalsLogged.get(url) || 0) < 60_000)) {
-        mediaRefusalsLogged.set(url, now);
-        appendErrorLog({ what: 'media permission refused', url, mediaTypes: details.mediaTypes });
+  for (const s of [sess, session.defaultSession]) {
+    s.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      if (permission === 'media') {
+        const url = String(details.requestingUrl || '').slice(0, 300);
+        const now = Date.now();
+        if (!(now - (mediaRefusalsLogged.get(url) || 0) < 60_000)) {
+          if (mediaRefusalsLogged.size > 200) mediaRefusalsLogged.clear();
+          mediaRefusalsLogged.set(url, now);
+          appendErrorLog({ what: 'media permission refused', url, mediaTypes: details.mediaTypes });
+        }
       }
-      return callback(false);
-    }
-    callback(ANY_SITE_PERMISSIONS.has(permission) || isLitOrigin(details.requestingUrl));
-  });
+      callback(isPermissionAllowed(permission, details.requestingUrl));
+    });
+    s.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
+      isPermissionAllowed(permission, details?.requestingUrl || requestingOrigin));
+    s.setDevicePermissionHandler(() => false);   // no HID, serial or USB devices
+  }
 
   // Silence the site's broken favicon requests
   sess.webRequest.onBeforeRequest(

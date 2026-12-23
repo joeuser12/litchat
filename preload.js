@@ -1,8 +1,10 @@
 const { contextBridge, ipcRenderer } = require('electron');
 // Only the chat itself gets the bridge. The main window also shows the site's
 // login pages (auth. and www.literotica.com), and whatever scripts those load
-// have no business reading DM history or uploading to our albums.
-if (location.hostname === 'chat.literotica.com') contextBridge.exposeInMainWorld('litChat', {
+// have no business reading DM history or uploading to our albums. The whole
+// origin is compared: http://chat.literotica.com is anyone on the network path.
+// (CHAT_ORIGIN in origins.js; this preload runs sandboxed and cannot require it.)
+if (location.origin === 'https://chat.literotica.com') contextBridge.exposeInMainWorld('litChat', {
   openRooms:        () => ipcRenderer.send('ui:openRooms'),
   openLogs:         () => ipcRenderer.send('ui:openLogs'),
   getStatusHidden:  (jid) => ipcRenderer.invoke('status:getHidden', jid),
