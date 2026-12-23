@@ -35,8 +35,8 @@ let useCounter = 0;
 // ── JID helpers ──────────────────────────────────────────────────────────────
 
 // The nick is always the resource after '/' when present:
-//   "nudist@conference.server/arizona527" → "arizona527"
-//   "arizona527@server"                  → "arizona527"
+//   "nudist@conference.server/somenick01" → "somenick01"
+//   "somenick01@server"                  → "somenick01"
 function nickOf(jid) {
   if (!jid) return null;
   const slash = jid.indexOf('/');
