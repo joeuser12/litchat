@@ -7,7 +7,9 @@ function decorate(m) {
   return { ...m, sig: msgSig(m), fromUser: nickOf(m.from), toUser: nickOf(m.to), room: roomOf(m) };
 }
 
-contextBridge.exposeInMainWorld('logAPI', {
+// Only in the page this was written for: should the window ever end up on
+// another page, that page gets nothing (see local-window.js).
+if (location.protocol === 'file:' && location.pathname.endsWith('/log-viewer.html')) contextBridge.exposeInMainWorld('logAPI', {
   listUsers() {
     const users = new Set();
     for (const m of readAllMessages()) {

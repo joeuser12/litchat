@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-q+FryvVC38tp0IzgCtQyPPF3F/U8lLxUjbyWeD5rA8M='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Chat Logs</title>
   <style>
@@ -383,7 +384,7 @@
         : '';
       return `
         <div class="ctx-group${colClass}">
-          <div class="ctx-header" onclick="if(!event.target.classList.contains('ctx-del'))this.closest('.ctx-group').classList.toggle('collapsed')">
+          <div class="ctx-header">
             <span class="ctx-badge ${badgeClass}">${esc(badgeClass === 'dm' ? 'DM' : 'ROOM')}</span>
             <span class="ctx-title">${esc(label)}</span>
             <span class="ctx-count">${messages.length} message${messages.length !== 1 ? 's' : ''}</span>
@@ -518,8 +519,14 @@
       else loadRecent();
     }
 
-    // Event delegation for delete buttons
+    // Event delegation for delete buttons and for folding a conversation (a click
+    // on its header; inline onclick handlers are not allowed by the page's CSP)
     msgsEl.addEventListener('click', async e => {
+      const header = e.target.closest('.ctx-header');
+      if (header && !e.target.closest('.ctx-del')) {
+        header.closest('.ctx-group').classList.toggle('collapsed');
+        return;
+      }
       const msgDel = e.target.closest('.msg-del');
       if (msgDel) {
         e.stopPropagation();
