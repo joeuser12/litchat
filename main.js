@@ -200,6 +200,7 @@ const stories = require('./stories-api');
 const { parseLinkMeta } = require('./link-meta');
 const { isPreviewableUrl, resolvesToPublic } = require('./preview-guard');
 const { initialHistory, addToHistory, modelMessages, buildLlamaPrompt, replyDelay, MAX_REPLIES: MAX_AWAY_REPLIES } = require('./away-reply');
+const updaterPolicy = require('./updater-policy');
 
 const USER_CSS        = path.join(PROFILE_DIR, 'user.css');
 const USER_JS         = path.join(PROFILE_DIR, 'user.js');
@@ -304,7 +305,7 @@ protocol.registerSchemesAsPrivileged([
 let awayConversations = new Map();         // per-sender LLM away-reply state (see queueLlmAwayReply)
 
 // Auto-updater state — read by createAppMenu() to reflect current status
-let updateState = 'idle';   // 'idle' | 'checking' | 'downloading' | 'ready'
+let updateState = 'idle';   // 'idle' | 'checking' | 'downloading' | 'ready' | 'failed' | 'elsewhere' | 'available' (notify mode)
 let updateVersion = null;
 let _autoUpdater = null;
 // Each release's page carries its CHANGELOG.md section as the release notes.
@@ -315,6 +316,8 @@ const RELEASES_URL = 'https://github.com/joeuser12/litchat/releases';
 // run would download the NSIS installer and quietly turn the portable exe the user
 // placed somewhere deliberately into an ordinary installed app. Updates are manual there.
 const IS_PORTABLE = !!process.env.PORTABLE_EXECUTABLE_FILE;
+// 'auto', 'notify' or 'none'; see updateMode in updater-policy.js.
+const UPDATE_MODE = updaterPolicy.updateMode({ isPackaged: app.isPackaged, platform: process.platform, isPortable: IS_PORTABLE });
 
 // Windows only shows an app's notifications when the app's AppUserModelID
 // matches a Start Menu shortcut carrying the same ID. The installer creates that
@@ -4349,10 +4352,10 @@ function switchProfile(id) {
       const baseArgs = process.argv.slice(1).filter((a, i, arr) =>
         a !== '--profile' && arr[i - 1] !== '--profile'
       );
-      app.relaunch({ args: [...baseArgs, '--profile', id] });
+      app.relaunch(updaterPolicy.relaunchOptions({ args: [...baseArgs, '--profile', id] }));
     } else {
       updateProfiles(p => { p.active = id; });
-      app.relaunch();
+      app.relaunch(updaterPolicy.relaunchOptions());
     }
     app.quit();
   });
@@ -5025,7 +5028,7 @@ function createAppMenu() {
               if (!settings.prefs) settings.prefs = {};
               settings.prefs.lowMemoryMode = enabling;
               saveSettings();
-              app.relaunch();
+              app.relaunch(updaterPolicy.relaunchOptions());
               app.quit();
             });
           },
@@ -5036,25 +5039,23 @@ function createAppMenu() {
         { type: 'separator' },
         // ── App ──────────────────────────────────────────────────────────────
         (() => {
-          if (!app.isPackaged) return { label: 'Check for Updates (dev build)', enabled: false };
-          if (IS_PORTABLE) {
-            // Portable builds can't update themselves in place — link to releases instead.
+          if (UPDATE_MODE === 'none') return { label: 'Check for Updates (dev build)', enabled: false };
+          if (UPDATE_MODE === 'notify') {
+            // macOS and portable builds can't update themselves in place (see
+            // updateMode in updater-policy.js) — link to releases instead.
             return {
-              label: 'Get Updates on GitHub…',
-              click: () => shell.openExternal(`${RELEASES_URL}/latest`).catch(() => {}),
-            };
-          }
-          if (process.platform === 'darwin') {
-            // No auto-update on macOS (requires a signed app) — link to releases instead.
-            return {
-              label: 'Get Updates on GitHub…',
-              click: () => shell.openExternal(`${RELEASES_URL}/latest`).catch(() => {}),
+              label: updateState === 'available' ? `Get ${updateVersion} on GitHub…` : 'Get Updates on GitHub…',
+              click: () => openExternalSafe(`${RELEASES_URL}/latest`),
             };
           }
           if (updateState === 'ready')       return { label: `Install Update (${updateVersion})…`, click: () => _autoUpdater.quitAndInstall() };
           if (updateState === 'downloading') return { label: `Downloading ${updateVersion}…`, enabled: false };
           if (updateState === 'checking')    return { label: 'Checking for Updates…', enabled: false };
-          return { label: 'Check for Updates', click: () => _autoUpdater?.checkForUpdates().catch(() => {}) };
+          if (updateState === 'elsewhere')   return { label: 'Updates Are Checked by Another Profile', enabled: false };
+          return {
+            label: updateState === 'failed' ? 'Check for Updates (last check failed)' : 'Check for Updates',
+            click: checkForUpdatesNow,
+          };
         })(),
         { label: 'What\'s New…', click: () => shell.openExternal(RELEASES_URL).catch(() => {}) },
         {
@@ -5133,27 +5134,74 @@ function setupTray() {
   createAppMenu();   // refresh the Minimize to Tray item now that tray state is known
 }
 
-function setupAutoUpdater() {
-  if (!app.isPackaged) return;
-  // See IS_PORTABLE: updating a portable copy would install the app instead.
-  if (IS_PORTABLE) return;
-  // electron-updater refuses to update unsigned apps on macOS; the menu links
-  // to the GitHub releases page instead (see createAppMenu).
-  if (process.platform === 'darwin') return;
+// Shared by every profile's process: only the lock holder checks and downloads,
+// and a new version is announced once, not once per profile.
+const UPDATE_LOCK_FILE   = path.join(BASE_USERDATA, 'updater.lock');
+const UPDATE_NOTICE_FILE = path.join(BASE_USERDATA, 'update-notice.json');
+const UPDATE_CHECK_EVERY_MS = 4 * 60 * 60 * 1000;
+const updateErrorsSeen = new Map();
+let holdsUpdateLock = false;
+let lastUpdateCheck = 0;
 
+// Failed checks and downloads go to page-errors.log (once a day per message), and
+// the menu says the last check failed. No dialog: an offline machine fails every check.
+function recordUpdateError(err) {
+  const message = String(err?.message || err).split('\n')[0].slice(0, 300);
+  console.error('[updater]', message);
+  if (updaterPolicy.shouldRecordError(updateErrorsSeen, message))
+    appendErrorLog({ what: 'update check failed', mode: UPDATE_MODE, error: message });
+  if (UPDATE_MODE === 'auto' && updateState !== 'ready') { updateState = 'failed'; createAppMenu(); }
+}
+
+function checkForUpdatesNow() {
+  if (!holdsUpdateLock) holdsUpdateLock = updaterPolicy.acquireLock(UPDATE_LOCK_FILE);
+  if (!holdsUpdateLock) return;
+  lastUpdateCheck = Date.now();
+  getAutoUpdater().checkForUpdates().catch(recordUpdateError);
+}
+
+function announceUpdate(version) {
+  const announced = updaterPolicy.loadAnnounced(UPDATE_NOTICE_FILE);
+  if (!updaterPolicy.shouldAnnounce({ latest: version, current: app.getVersion(), announced })) return;
+  updaterPolicy.saveAnnounced(UPDATE_NOTICE_FILE, version);
+  const { dialog } = require('electron');
+  dialog.showMessageBox(win, {
+    type: 'info',
+    buttons: ['Open Releases Page', 'Later'],
+    defaultId: 0,
+    cancelId: 1,
+    title: 'Update Available',
+    message: `Lit Chat ${version} is available.`,
+    detail: 'This copy of Lit Chat can\'t update itself. Download the new version from the releases page. ' +
+            'The Lit Chat menu links there too.',
+  }).then(({ response }) => {
+    if (response === 0) openExternalSafe(`${RELEASES_URL}/tag/v${encodeURIComponent(version)}`);
+  }).catch(() => {});
+}
+
+function getAutoUpdater() {
+  if (_autoUpdater) return _autoUpdater;
   const { autoUpdater } = require('electron-updater');
   _autoUpdater = autoUpdater;
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
+  // In 'notify' mode electron-updater only reads the release's update manifest.
+  autoUpdater.autoDownload = UPDATE_MODE === 'auto';
+  autoUpdater.autoInstallOnAppQuit = UPDATE_MODE === 'auto';
 
   autoUpdater.on('checking-for-update', () => {
+    if (UPDATE_MODE !== 'auto') return;
     updateState = 'checking';
     createAppMenu();
   });
 
   autoUpdater.on('update-available', info => {
-    updateState = 'downloading';
     updateVersion = info.version;
+    if (UPDATE_MODE === 'notify') {
+      updateState = 'available';
+      createAppMenu();
+      announceUpdate(info.version);
+      return;
+    }
+    updateState = 'downloading';
     createAppMenu();
     sendNotification({
       title: 'Update downloading',
@@ -5187,19 +5235,32 @@ function setupAutoUpdater() {
     });
   });
 
-  autoUpdater.on('error', err => {
-    console.error('[updater]', err.message);
-    updateState = 'idle';
-    createAppMenu();
-  });
+  autoUpdater.on('error', recordUpdateError);
+  return autoUpdater;
+}
 
-  // Check on startup, then every 4 hours until an update is downloaded. With the
-  // update already on disk, electron-updater re-fires update-available and
-  // update-downloaded on each check, which would repeat the notification and dialog.
-  autoUpdater.checkForUpdates().catch(() => {});
-  setInterval(() => {
-    if (updateState !== 'ready') autoUpdater.checkForUpdates().catch(() => {});
-  }, 4 * 60 * 60 * 1000);
+// Runs at startup and every HEARTBEAT_MS: take or refresh the updater lock, and
+// as the holder check on startup and then every 4 hours until an update is
+// downloaded. With the update already on disk, electron-updater re-fires
+// update-available and update-downloaded on each check, which would repeat the
+// notification and dialog. A process that loses the lock stops checking; one
+// that gains it (the holder quit or died) starts.
+function updaterTick() {
+  holdsUpdateLock = updaterPolicy.acquireLock(UPDATE_LOCK_FILE);
+  if (!holdsUpdateLock) {
+    if (updateState === 'idle' || updateState === 'failed') { updateState = 'elsewhere'; createAppMenu(); }
+    return;
+  }
+  if (updateState === 'elsewhere') { updateState = 'idle'; createAppMenu(); }
+  if (updateState === 'ready') return;
+  if (Date.now() - lastUpdateCheck >= UPDATE_CHECK_EVERY_MS) checkForUpdatesNow();
+}
+
+function setupAutoUpdater() {
+  if (UPDATE_MODE === 'none') return;
+  app.on('will-quit', () => updaterPolicy.releaseLock(UPDATE_LOCK_FILE));
+  updaterTick();
+  setInterval(updaterTick, updaterPolicy.HEARTBEAT_MS);
 }
 
 // ── PicPub photo sharing ─────────────────────────────────────────────────────

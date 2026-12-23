@@ -13,7 +13,8 @@
     "build:linux": "electron-builder --linux",
     "build:win": "electron-builder --win",
     "build:mac": "electron-builder --mac",
-    "build:all": "electron-builder --linux --win"
+    "build:all": "electron-builder --linux --win",
+    "test": "bun test"
   },
   "devDependencies": {
     "electron": "^43.10.1",
@@ -51,6 +52,7 @@
       "friendly-error.js",
       "notes.js",
       "watch.js",
+      "updater-policy.js",
       "log-viewer.html",
       "log-viewer-preload.js",
       "rooms.html",

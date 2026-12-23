@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # electron, electron-builder and electron-updater
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+
+  # The actions in .github/workflows, pinned to commit SHAs; Dependabot updates the
+  # SHA and the version comment after it together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ['*']
