@@ -194,6 +194,8 @@ const { parsePhotoBody } = require('./media-parse');
 const { loadWatchList, saveWatchList } = require('./watch');
 const { loadIgnoreList, saveIgnoreList, addTo: addIgnore, removeFrom: removeIgnore, normNick } = require('./ignore');
 const { loadCaps, saveCaps, recordCap, hasCap } = require('./caps');
+const { capsHandshakeStep } = require('./caps-handshake');
+const { logSenderNick } = require('./ignore-page');
 const { buildChatContextMenu, urlFromSelection, menuLabelUrl, canOpenPageInBrowser, copyTextSafely } = require('./context-menu');
 const { friendlyFetchError } = require('./friendly-error');
 const stories = require('./stories-api');
@@ -1009,6 +1011,9 @@ function createWindow() {
       }
     } catch {}
     injectStanzaGuard();
+    // As early as the stanza guard, so the ignore hooks are in before Candy
+    // shows a message; it waits in the page for Candy (see ensureIgnoreInPage).
+    injectIgnore().catch(() => {});
     // Detect server error pages (e.g. 500 Internal Server Error) and auto-reload
     // instead of leaving the user staring at a blank or cryptic error screen.
     const pageText = await win.webContents.executeJavaScript(
@@ -1196,7 +1201,7 @@ function createWindow() {
         })();
         // Suppress presence notifications briefly while the initial roster flood passes
         setTimeout(() => { if (gen === pageLoadGen) presenceNotifyReady = true; }, 5000);
-        injectIgnore();
+        ensureIgnoreInPage(gen);
         pushWatchListToPage();
         injectCaps();
         injectNavButtons();
@@ -1588,6 +1593,8 @@ function injectCaps() {
       var wireJid = {};   // lowercased nick -> full JID exactly as seen on the wire
       var peers   = {};   // lowercased nick -> peer's protocol version
       var greeted = {};   // lowercased nick -> we have sent them a hello this session
+      var acked   = new Map(); // lowercased nick -> we have answered their hello (see caps-handshake.js)
+      var ACK_LIMIT = 500;
       var armedOn = null; // the Strophe.Connection our handlers are attached to
       var hMsg    = null; // Strophe.Handler objects, kept so we can tell whether
       var hPres   = null; // they are still registered (see arm() below)
@@ -1660,25 +1667,28 @@ function injectCaps() {
       }
 
       // Users on LitChat's ignore list get no hello or ack: either would tell
-      // someone the user is ignoring that they run LitChat.
+      // someone the user is ignoring that they run LitChat. Without the ignore
+      // filter in the page (it failed to install; see ensureIgnoreInPage) the
+      // list is unknown, so nobody is greeted or answered.
       function ignored(nick) {
-        try { return !!(window._litIgnore && window._litIgnore.has(nick)); } catch (e) { return false; }
+        try { return !window._litIgnore || !!window._litIgnore.has(nick); } catch (e) { return true; }
       }
+
+      ${capsHandshakeStep.toString()}
 
       function onCaps(stanza, x, from) {
         var nick = nickOf(from);
         if (!nick) return;
         var kind = x.getAttribute('t');
         var version = x.getAttribute('v') || '?';
+        var type = stanza.getAttribute('type');
         stats.recv++;
-        stats.last = { nick: nick, kind: kind, v: version, at: new Date().toISOString() };
-        if (kind === 'hello') {
-          greeted[nick] = true;      // they opened; no need for us to greet them
-          record(nick, version);
-          if (!ignored(nick)) sendCaps(from, 'ack');   // reply to the exact JID we were given
-        } else if (kind === 'ack') {
-          record(nick, version);
-        }
+        stats.last = { nick: nick, kind: kind, type: type, v: version, at: new Date().toISOString() };
+        var step = capsHandshakeStep(acked, { type: type, kind: kind, nick: nick, ignored: ignored(nick) }, ACK_LIMIT);
+        if (!step.record) { stats.dropped = (stats.dropped || 0) + 1; return; }
+        if (kind === 'hello') greeted[nick] = true;   // they opened; no need for us to greet them
+        record(nick, version);
+        if (step.ack) sendCaps(from, 'ack');          // reply to the exact JID we were given
       }
 
       // Strophe removes a handler that returns anything falsy, so this must
@@ -1835,6 +1845,22 @@ function injectCaps() {
     .catch(e => console.error('[caps] inject failed:', e.message));
 }
 
+// Once the chat UI is up, Candy is loaded and the ignore filter should be in
+// place within moments. If it is not, every message from an ignored user would
+// show, so retry for a while and then say so in page-errors.log.
+async function ensureIgnoreInPage(gen) {
+  let state = 'not run';
+  for (let i = 0; i < 20; i++) {
+    if (gen !== pageLoadGen || !win || win.isDestroyed()) return;
+    state = await injectIgnore().catch(e => 'inject failed: ' + e.message);
+    if (state === 'active') return;
+    await new Promise(r => setTimeout(r, 500));
+  }
+  if (gen !== pageLoadGen) return;
+  console.warn('[ignore] not active in the page:', state);
+  appendErrorLog({ what: 'ignore list not active in the page; ignored users are not hidden', error: String(state) });
+}
+
 // LitChat's own ignore, replacing Candy's native one. Native ignore stores
 // room-occupant JIDs (room@conference/Nick) in a per-session server privacy
 // list and Candy never filters client-side, so it only held in the room where
@@ -1845,228 +1871,269 @@ function injectCaps() {
 // so the UI users already know keeps working.
 // NOTE: injected template — keep it free of backslashes and regex literals.
 function injectIgnore() {
-  win.webContents.executeJavaScript(`
-    (function() {
-      if (window._litIgnoreActive) return;
-      if (typeof Candy === 'undefined' || !window.jQuery || !window.litChat) return;
-      window._litIgnoreActive = true;
-      var jq = window.jQuery;
-      var names = new Set();   // lowercased nicks
+  return win.webContents.executeJavaScript(`
+    (function(initial) {
+      if (window._litIgnoreActive) return 'active';
+      // The bridge only exists on the chat host; the login pages never get one.
+      if (!window.litChat) return 'no-bridge';
+      // The list comes with the script, so it is in force from the first hook
+      // on. A change made before install lands here too (pushIgnoreListToPage).
+      window._litIgnorePending = initial;
+      if (!window._litIgnoreWaiting) {
+        // Candy and jQuery load a little after did-finish-load: wait for them,
+        // so the hooks are in place before Candy shows its first message. An
+        // install that throws is undone and tried again a little later.
+        var tries = 0;
+        window._litIgnoreWaiting = true;
+        (function attempt() {
+          if (typeof Candy !== 'undefined' && window.jQuery) {
+            try {
+              install();
+              window._litIgnoreActive = true;
+              window._litIgnoreError = null;
+              window._litIgnoreWaiting = false;
+              return;
+            } catch (e) {
+              try { window.jQuery(Candy).off('.litignore'); } catch (e2) {}
+              window._litIgnore = undefined;
+              window._litIgnoreError = String(e && e.message || e);
+            }
+          }
+          if (++tries < 1200) setTimeout(attempt, window._litIgnoreError ? 1000 : 100);
+          else window._litIgnoreWaiting = false;
+        })();
+      }
+      if (window._litIgnoreActive) return 'active';
+      return window._litIgnoreError ? 'error: ' + window._litIgnoreError : 'waiting';
 
-      function norm(s) { return String(s == null ? '' : s).trim().toLowerCase(); }
-      function has(nick) { var n = norm(nick); return !!n && names.has(n); }
-      function resourceOf(jid) { try { return Strophe.getResourceFromJid(jid) || ''; } catch (e) { return ''; } }
+      function install() {
+        var jq = window.jQuery;
+        var names = new Set();   // lowercased nicks
 
-      var style = document.createElement('style');
-      // Second rule: the site gives the roster name a fixed 110px and floats the
-      // 19px icons right, so a third icon (ignore, next to a moderator/owner star
-      // and the menu arrow) wraps onto the next line whenever the row is a little
-      // narrower, e.g. once the roster has a scrollbar. Size the name to what is
-      // left after three icons instead.
-      style.textContent = 'ul.message-pane > li.lit-ignored { display: none !important; }' +
-        ' #candy .roster-pane .user.status-ignored .label { width: calc(100% - 60px) !important; text-overflow: ellipsis; }';
-      document.head.appendChild(style);
+        function norm(s) { return String(s == null ? '' : s).trim().toLowerCase(); }
+        function has(nick) { var n = norm(nick); return !!n && names.has(n); }
+        function resourceOf(jid) { try { return Strophe.getResourceFromJid(jid) || ''; } catch (e) { return ''; } }
 
-      // ── Enforcement: Candy's own hooks (a false return is honoured) ─────────
-      // Suppressing here also skips unread counters and the site's notification
-      // plugin, which both run after this hook.
-      jq(Candy).on('candy:view.message.before-show.litignore', function(e, a) {
-        if (a && has(a.name)) return false;
-      });
-      // An incoming private message from an ignored nick must not open/flash a tab.
-      jq(Candy).on('candy:view.private-room.before-open.litignore', function(e, a) {
-        if (a && has(a.roomName)) return false;
-      });
-      // Stamp the (uncropped) sender nick on every message rendered from now on,
-      // so sweep() can match exactly instead of by the cropped display name.
-      jq(Candy).on('candy:view.message.before-render.litignore', function(e, a) {
-        if (a && typeof a.template === 'string' && a.template.indexOf('data-lit-nick') === -1) {
-          a.template = a.template.replace('<li', '<li data-lit-nick="{{name}}"');
+        var style = document.getElementById('lit-ignore-style') || document.createElement('style');
+        style.id = 'lit-ignore-style';
+        // Second rule: the site gives the roster name a fixed 110px and floats the
+        // 19px icons right, so a third icon (ignore, next to a moderator/owner star
+        // and the menu arrow) wraps onto the next line whenever the row is a little
+        // narrower, e.g. once the roster has a scrollbar. Size the name to what is
+        // left after three icons instead.
+        // The history block injectDMHistory adds to a private tab is one <li>
+        // holding a list of its own; its entries are hidden the same way.
+        style.textContent = 'ul.message-pane > li.lit-ignored, .lit-dm-history li.lit-ignored { display: none !important; }' +
+          ' #candy .roster-pane .user.status-ignored .label { width: calc(100% - 60px) !important; text-overflow: ellipsis; }';
+        document.head.appendChild(style);
+
+        // ── Enforcement: Candy's own hooks (a false return is honoured) ─────────
+        // Suppressing here also skips unread counters and the site's notification
+        // plugin, which both run after this hook.
+        jq(Candy).on('candy:view.message.before-show.litignore', function(e, a) {
+          if (a && has(a.name)) return false;
+        });
+        // An incoming private message from an ignored nick must not open/flash a tab.
+        jq(Candy).on('candy:view.private-room.before-open.litignore', function(e, a) {
+          if (a && has(a.roomName)) return false;
+        });
+        // Stamp the (uncropped) sender nick on every message rendered from now on,
+        // so sweep() can match exactly instead of by the cropped display name.
+        jq(Candy).on('candy:view.message.before-render.litignore', function(e, a) {
+          if (a && typeof a.template === 'string' && a.template.indexOf('data-lit-nick') === -1) {
+            a.template = a.template.replace('<li', '<li data-lit-nick="{{name}}"');
+          }
+        });
+
+        // ── Already-rendered messages (room history that arrived before this
+        // script, or messages from someone who is ignored only now) ─────────────
+        function cropNick(n) {
+          try { return Candy.Util.crop(n, Candy.View.getOptions().crop.message.nickname); } catch (e) { return n; }
         }
-      });
-
-      // ── Already-rendered messages (room history that arrived before this
-      // script, or messages from someone who is ignored only now) ─────────────
-      function cropNick(n) {
-        try { return Candy.Util.crop(n, Candy.View.getOptions().crop.message.nickname); } catch (e) { return n; }
-      }
-      function sweep() {
-        var cropped = new Set();
-        names.forEach(function(n) { cropped.add(norm(cropNick(n))); });
-        document.querySelectorAll('ul.message-pane > li').forEach(function(li) {
-          if (li.hasAttribute('data-lit-owned')) return;
-          var hit, nick = li.getAttribute('data-lit-nick');
-          if (nick !== null) {
-            hit = has(nick);
-          } else {
-            var label = li.querySelector(':scope > div > a.label');
-            hit = !!label && cropped.has(norm(label.textContent));
-          }
-          li.classList.toggle('lit-ignored', hit);
-        });
-      }
-
-      // ── Roster: ignore icon for that nick in every room ─────────────────────
-      function markRosterUser(el) {
-        var ig = has(el.getAttribute('data-nick'));
-        if (ig) el.classList.add('status-ignored');
-        else if (el._litIgnored) el.classList.remove('status-ignored');
-        el._litIgnored = ig;
-      }
-      function syncRoster() {
-        document.querySelectorAll('.roster-pane .user[data-nick]').forEach(markRosterUser);
-      }
-      jq(Candy).on('candy:view.roster.after-update.litignore', function(e, a) {
-        var el = a && a.element && a.element[0];
-        if (el && el.getAttribute) markRosterUser(el);
-      });
-
-      // ── Roster popup menu: Ignore / Unignore drive LitChat's list ───────────
-      function info(text) {
-        try {
-          var cur = Candy.View.getCurrent().roomJid;
-          if (cur) Candy.View.Pane.Chat.infoMessage(cur, 'Ignore:', text);
-        } catch (e) {}
-      }
-      function change(nick, add) {
-        var p = add ? window.litChat.ignoreUser(nick) : window.litChat.unignoreUser(nick);
-        Promise.resolve(p).then(function(changed) {
-          if (!changed) return;
-          info(add
-            ? 'You are now ignoring ' + nick + ' in all rooms and private messages.'
-            : 'You are no longer ignoring ' + nick + '.');
-        }).catch(function() {});
-      }
-      jq(Candy).on('candy:view.roster.context-menu.litignore', function(e, a) {
-        var ml = a && a.menulinks;
-        if (!ml) return;
-        function notMe(user, me) { return me.getNick() !== user.getNick(); }
-        ml.ignore = jq.extend({ 'class': 'ignore', label: jq.i18n._('ignoreActionLabel') }, ml.ignore, {
-          requiredPermission: function(user, me) { return notMe(user, me) && !has(user.getNick()); },
-          callback: function(ev, roomJid, user) { change(user.getNick(), true); }
-        });
-        ml.unignore = jq.extend({ 'class': 'unignore', label: jq.i18n._('unignoreActionLabel') }, ml.unignore, {
-          requiredPermission: function(user, me) { return notMe(user, me) && has(user.getNick()); },
-          callback: function(ev, roomJid, user) { change(user.getNick(), false); }
-        });
-        if (ml['private'] && typeof ml['private'].requiredPermission === 'function') {
-          var origPriv = ml['private'].requiredPermission;
-          ml['private'].requiredPermission = function(user, me, elem) {
-            return !has(user.getNick()) && origPriv(user, me, elem);
-          };
+        function sweep() {
+          var cropped = new Set();
+          names.forEach(function(n) { cropped.add(norm(cropNick(n))); });
+          document.querySelectorAll('ul.message-pane > li').forEach(function(li) {
+            if (li.hasAttribute('data-lit-owned')) return;
+            var hit, nick = li.getAttribute('data-lit-nick');
+            if (nick !== null) {
+              hit = has(nick);
+            } else {
+              var label = li.querySelector(':scope > div > a.label');
+              hit = !!label && cropped.has(norm(label.textContent));
+            }
+            li.classList.toggle('lit-ignored', hit);
+          });
+          // DM history entries carry the sender's nick (see logSenderNick); the
+          // user's own entries carry none and stay.
+          document.querySelectorAll('.lit-dm-history li[data-lit-nick]').forEach(function(li) {
+            li.classList.toggle('lit-ignored', has(li.getAttribute('data-lit-nick')));
+          });
+          // Lets the history block recount what it shows.
+          try { document.dispatchEvent(new CustomEvent('lit-ignore-changed')); } catch (e) {}
         }
-      });
 
-      // ── Candy's native (room-scoped) privacy list ───────────────────────────
-      // Read with real result/error callbacks — Candy's own calls have none.
-      var PRIVACY = 'jabber:iq:privacy';
-      function getNative(cb) {
-        var c = Candy.Core.getConnection();
-        if (!c || !c.connected) return cb(null);
-        // Own watchdog: right after a (re)connect Strophe can report connected
-        // while the BOSH session is still stalled; an IQ sent then gets neither
-        // a reply nor Strophe's own timeout callback.
-        var done = false;
-        function finish(v) { if (done) return; done = true; clearTimeout(timer); cb(v); }
-        var timer = setTimeout(function() { finish(null); }, 15000);
-        try {
-          c.sendIQ(
-            $iq({ type: 'get' }).c('query', { xmlns: PRIVACY }).c('list', { name: 'ignore' }).tree(),
-            function(res) {
-              var vals = [];
-              jq(res).find('item').each(function() {
-                var it = jq(this);
-                if (it.attr('action') === 'deny' && it.attr('type') === 'jid' && it.attr('value')) vals.push(it.attr('value'));
-              });
-              finish(vals);
-            },
-            function() { finish(null); }
-          );
-        } catch (e) { finish(null); }
-      }
-      // Existing native ignores carry over once (main keeps the "imported" flag).
-      // Retried until the session is really up; it can take a minute to reconnect.
-      function importNative(attempt) {
-        attempt = attempt || 1;
-        window._litIgnore.nativeImport = 'pending (attempt ' + attempt + ')';
-        getNative(function(vals) {
-          window._litIgnore.nativeImport = vals ? 'fetched ' + vals.length : 'fetch failed (attempt ' + attempt + ')';
-          if (!vals) {
-            if (attempt < 12) setTimeout(function() { importNative(attempt + 1); }, 20000);
-            return;
-          }
-          var nicks = vals.map(resourceOf).filter(Boolean);
-          window.litChat.importNativeIgnores(nicks);
+        // ── Roster: ignore icon for that nick in every room ─────────────────────
+        function markRosterUser(el) {
+          var ig = has(el.getAttribute('data-nick'));
+          if (ig) el.classList.add('status-ignored');
+          else if (el._litIgnored) el.classList.remove('status-ignored');
+          el._litIgnored = ig;
+        }
+        function syncRoster() {
+          document.querySelectorAll('.roster-pane .user[data-nick]').forEach(markRosterUser);
+        }
+        jq(Candy).on('candy:view.roster.after-update.litignore', function(e, a) {
+          var el = a && a.element && a.element[0];
+          if (el && el.getAttribute) markRosterUser(el);
         });
-      }
-      // Unignoring in LitChat must also drop native entries for that nick, or the
-      // server would keep blocking them in the one room where they were ignored.
-      // Built from a fresh, successful GET (never from Candy's in-memory copy,
-      // which is empty early in a session) and with all nicks in one write.
-      // Removals run one at a time: each reads the whole server list and writes it
-      // back, so a second unignore whose read came before the first one's write
-      // put the first nick back on the list.
-      var nativeQueue = Promise.resolve();
-      function removeNative(nicks) {
-        nativeQueue = nativeQueue.then(function() {
-          return new Promise(function(done) { removeNativeNow(nicks, done); });
-        });
-      }
-      function removeNativeNow(nicks, done) {
-        var gone = new Set(nicks.map(norm));
-        getNative(function(vals) {
-          if (!vals) return done();
-          var keep = vals.filter(function(v) { return !gone.has(norm(resourceOf(v))); });
-          if (keep.length === vals.length) return done();
-          var iq = $iq({ type: 'set' }).c('query', { xmlns: PRIVACY }).c('list', { name: 'ignore' });
-          if (keep.length) {
-            keep.forEach(function(v, i) {
-              iq.c('item', { type: 'jid', value: v, action: 'deny', order: String(i) }).c('message').up().up();
-            });
-          } else {
-            iq.c('item', { action: 'allow', order: '0' }).up();
-          }
-          // Same watchdog as getNative: a stalled session may call neither callback,
-          // which would hold up every later removal.
-          var finished = false;
-          var timer = setTimeout(finish, 15000);
-          function finish() { if (finished) return; finished = true; clearTimeout(timer); done(); }
+
+        // ── Roster popup menu: Ignore / Unignore drive LitChat's list ───────────
+        function info(text) {
           try {
-            Candy.Core.getConnection().sendIQ(iq.tree(), function() {
-              try {
-                var mem = Candy.Core.getUser().getPrivacyList('ignore');
-                for (var i = mem.length - 1; i >= 0; i--) {
-                  if (gone.has(norm(resourceOf(mem[i])))) mem.splice(i, 1);
-                }
-              } catch (e) {}
-              finish();
-            }, function() {
-              console.warn('[lit-ignore] could not update the native privacy list');
-              finish();
-            }, 10000);
-          } catch (e) { finish(); }
-        });
-      }
-
-      window._litIgnore = {
-        has: has,
-        set: function(list) {
-          var next = new Set((list || []).map(norm).filter(Boolean));
-          var removed = [];
-          names.forEach(function(n) { if (!next.has(n)) removed.push(n); });
-          names = next;
-          sweep();
-          syncRoster();
-          if (removed.length) removeNative(removed);
+            var cur = Candy.View.getCurrent().roomJid;
+            if (cur) Candy.View.Pane.Chat.infoMessage(cur, 'Ignore:', text);
+          } catch (e) {}
         }
-      };
+        function change(nick, add) {
+          var p = add ? window.litChat.ignoreUser(nick) : window.litChat.unignoreUser(nick);
+          Promise.resolve(p).then(function(changed) {
+            if (!changed) return;
+            info(add
+              ? 'You are now ignoring ' + nick + ' in all rooms and private messages.'
+              : 'You are no longer ignoring ' + nick + '.');
+          }).catch(function() {});
+        }
+        jq(Candy).on('candy:view.roster.context-menu.litignore', function(e, a) {
+          var ml = a && a.menulinks;
+          if (!ml) return;
+          function notMe(user, me) { return me.getNick() !== user.getNick(); }
+          ml.ignore = jq.extend({ 'class': 'ignore', label: jq.i18n._('ignoreActionLabel') }, ml.ignore, {
+            requiredPermission: function(user, me) { return notMe(user, me) && !has(user.getNick()); },
+            callback: function(ev, roomJid, user) { change(user.getNick(), true); }
+          });
+          ml.unignore = jq.extend({ 'class': 'unignore', label: jq.i18n._('unignoreActionLabel') }, ml.unignore, {
+            requiredPermission: function(user, me) { return notMe(user, me) && has(user.getNick()); },
+            callback: function(ev, roomJid, user) { change(user.getNick(), false); }
+          });
+          if (ml['private'] && typeof ml['private'].requiredPermission === 'function') {
+            var origPriv = ml['private'].requiredPermission;
+            ml['private'].requiredPermission = function(user, me, elem) {
+              return !has(user.getNick()) && origPriv(user, me, elem);
+            };
+          }
+        });
 
-      window.litChat.getIgnoreList().then(function(list) {
-        window._litIgnore.set(list);
-        importNative();
-      }).catch(function() {});
-    })();
-  `).catch(() => {});
+        // ── Candy's native (room-scoped) privacy list ───────────────────────────
+        // Read with real result/error callbacks — Candy's own calls have none.
+        var PRIVACY = 'jabber:iq:privacy';
+        function getNative(cb) {
+          var c = Candy.Core.getConnection();
+          if (!c || !c.connected) return cb(null);
+          // Own watchdog: right after a (re)connect Strophe can report connected
+          // while the BOSH session is still stalled; an IQ sent then gets neither
+          // a reply nor Strophe's own timeout callback.
+          var done = false;
+          function finish(v) { if (done) return; done = true; clearTimeout(timer); cb(v); }
+          var timer = setTimeout(function() { finish(null); }, 15000);
+          try {
+            c.sendIQ(
+              $iq({ type: 'get' }).c('query', { xmlns: PRIVACY }).c('list', { name: 'ignore' }).tree(),
+              function(res) {
+                var vals = [];
+                jq(res).find('item').each(function() {
+                  var it = jq(this);
+                  if (it.attr('action') === 'deny' && it.attr('type') === 'jid' && it.attr('value')) vals.push(it.attr('value'));
+                });
+                finish(vals);
+              },
+              function() { finish(null); }
+            );
+          } catch (e) { finish(null); }
+        }
+        // Existing native ignores carry over once (main keeps the "imported" flag).
+        // Retried until the session is really up; it can take a minute to reconnect.
+        function importNative(attempt) {
+          attempt = attempt || 1;
+          window._litIgnore.nativeImport = 'pending (attempt ' + attempt + ')';
+          getNative(function(vals) {
+            window._litIgnore.nativeImport = vals ? 'fetched ' + vals.length : 'fetch failed (attempt ' + attempt + ')';
+            if (!vals) {
+              if (attempt < 12) setTimeout(function() { importNative(attempt + 1); }, 20000);
+              return;
+            }
+            var nicks = vals.map(resourceOf).filter(Boolean);
+            window.litChat.importNativeIgnores(nicks);
+          });
+        }
+        // Unignoring in LitChat must also drop native entries for that nick, or the
+        // server would keep blocking them in the one room where they were ignored.
+        // Built from a fresh, successful GET (never from Candy's in-memory copy,
+        // which is empty early in a session) and with all nicks in one write.
+        // Removals run one at a time: each reads the whole server list and writes it
+        // back, so a second unignore whose read came before the first one's write
+        // put the first nick back on the list.
+        var nativeQueue = Promise.resolve();
+        function removeNative(nicks) {
+          nativeQueue = nativeQueue.then(function() {
+            return new Promise(function(done) { removeNativeNow(nicks, done); });
+          });
+        }
+        function removeNativeNow(nicks, done) {
+          var gone = new Set(nicks.map(norm));
+          getNative(function(vals) {
+            if (!vals) return done();
+            var keep = vals.filter(function(v) { return !gone.has(norm(resourceOf(v))); });
+            if (keep.length === vals.length) return done();
+            var iq = $iq({ type: 'set' }).c('query', { xmlns: PRIVACY }).c('list', { name: 'ignore' });
+            if (keep.length) {
+              keep.forEach(function(v, i) {
+                iq.c('item', { type: 'jid', value: v, action: 'deny', order: String(i) }).c('message').up().up();
+              });
+            } else {
+              iq.c('item', { action: 'allow', order: '0' }).up();
+            }
+            // Same watchdog as getNative: a stalled session may call neither callback,
+            // which would hold up every later removal.
+            var finished = false;
+            var timer = setTimeout(finish, 15000);
+            function finish() { if (finished) return; finished = true; clearTimeout(timer); done(); }
+            try {
+              Candy.Core.getConnection().sendIQ(iq.tree(), function() {
+                try {
+                  var mem = Candy.Core.getUser().getPrivacyList('ignore');
+                  for (var i = mem.length - 1; i >= 0; i--) {
+                    if (gone.has(norm(resourceOf(mem[i])))) mem.splice(i, 1);
+                  }
+                } catch (e) {}
+                finish();
+              }, function() {
+                console.warn('[lit-ignore] could not update the native privacy list');
+                finish();
+              }, 10000);
+            } catch (e) { finish(); }
+          });
+        }
+
+        window._litIgnore = {
+          has: has,
+          set: function(list) {
+            var next = new Set((list || []).map(norm).filter(Boolean));
+            var removed = [];
+            names.forEach(function(n) { if (!next.has(n)) removed.push(n); });
+            names = next;
+            sweep();
+            syncRoster();
+            if (removed.length) removeNative(removed);
+          }
+        };
+
+        window._litIgnore.set(window._litIgnorePending);
+        // Only the one-time carry-over of native ignores; never worth undoing the filter for.
+        try { importNative(); } catch (e) {}
+      }
+    })(${JSON.stringify([...ignoreList.values()])});
+  `);
 }
 
 // A private chat tab reads "@Nick"; add the room the PM came through, taken from
@@ -2138,7 +2205,29 @@ function injectDMHistory() {
                d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
       }
 
+      ${logSenderNick.toString()}
+      function isIgnoredNick(nick) {
+        try { return !!nick && !!(window._litIgnore && window._litIgnore.has(nick)); } catch (e) { return false; }
+      }
+      function historyLabel(n) {
+        return '▸ ' + n + ' previous message' + (n !== 1 ? 's' : '');
+      }
+      // Entries from someone on the ignore list are hidden, like their live
+      // messages; the ignore script's sweep() keeps that up to date when the
+      // list changes, and this recounts each block afterwards. A block with
+      // nothing left to show is hidden as a whole.
+      function refreshHistoryCounts() {
+        document.querySelectorAll('.lit-dm-history').forEach(function(block) {
+          var shown = block.querySelectorAll('details > ul > li:not(.lit-ignored)').length;
+          var label = block.querySelector('.lit-dm-count');
+          if (label) label.textContent = historyLabel(shown);
+          block.style.display = shown ? '' : 'none';
+        });
+      }
+      document.addEventListener('lit-ignore-changed', refreshHistoryCounts);
+
       function buildHistory(messages, myNick) {
+        var shown = 0;
         var items = messages.map(function(m) {
           function nickOf(jid) { var s=jid.indexOf('/'); return s!==-1?jid.slice(s+1):jid.split('@')[0]; }
           var sender = m.direction === 'sent'
@@ -2202,7 +2291,12 @@ function injectDMHistory() {
               }
             }
           }
-          return '<li style="padding:3px 8px;border-bottom:1px solid rgba(255,255,255,0.04);list-style:none">' +
+          var senderKey = logSenderNick(m);
+          var hidden = isIgnoredNick(senderKey);
+          if (!hidden) shown++;
+          return '<li style="padding:3px 8px;border-bottom:1px solid rgba(255,255,255,0.04);list-style:none"' +
+            (senderKey ? ' data-lit-nick="' + escHtml(senderKey) + '"' : '') +
+            (hidden ? ' class="lit-ignored"' : '') + '>' +
             '<small style="color:#4a4870;margin-right:6px">' + escHtml(fmtTs(m.ts)) + '</small>' +
             '<span style="color:#818cf8;font-weight:600;margin-right:6px">' + escHtml(sender) + '</span>' +
             '<span style="color:#cccaee">' + body + '</span>' +
@@ -2212,11 +2306,11 @@ function injectDMHistory() {
         // live-message enhancer (injectImageSharing) skips anything carrying it —
         // without that it treated the whole history as ONE message, appended the
         // oldest photo's thumbnail at the bottom and hid every in-place image.
-        return '<li style="list-style:none;padding:0;margin:0" class="lit-dm-history" data-lit-owned="history">' +
+        return '<li style="list-style:none;padding:0;margin:0' + (shown ? '' : ';display:none') + '" class="lit-dm-history" data-lit-owned="history">' +
           '<details open>' +
           '<summary style="cursor:pointer;padding:6px 8px;color:#4a4870;font-size:11px;' +
             'background:rgba(0,0,0,0.25);letter-spacing:0.05em;user-select:none">' +
-            '▸ ' + messages.length + ' previous message' + (messages.length !== 1 ? 's' : '') +
+            '<span class="lit-dm-count">' + historyLabel(shown) + '</span>' +
           '</summary>' +
           '<ul style="margin:0;padding:0;background:rgba(0,0,0,0.15)">' +
             items.join('') +
@@ -4706,7 +4800,9 @@ async function addWatchedUserViaPrompt(targetWin, prefill = '') {
 function pushIgnoreListToPage() {
   if (!win || win.isDestroyed()) return;
   win.webContents.executeJavaScript(
-    'window._litIgnore && window._litIgnore.set(' + JSON.stringify([...ignoreList.values()]) + ');0'
+    // Before the page filter is installed, leave the list for it to start from.
+    '(function(l) { if (window._litIgnore) window._litIgnore.set(l); else window._litIgnorePending = l; })(' +
+      JSON.stringify([...ignoreList.values()]) + ');0'
   ).catch(() => {});
 }
 
