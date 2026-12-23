@@ -194,7 +194,7 @@ const { parsePhotoBody } = require('./media-parse');
 const { loadWatchList, saveWatchList } = require('./watch');
 const { loadIgnoreList, saveIgnoreList, addTo: addIgnore, removeFrom: removeIgnore, normNick } = require('./ignore');
 const { loadCaps, saveCaps, recordCap, hasCap } = require('./caps');
-const { buildChatContextMenu, urlFromSelection, menuLabelUrl, canOpenPageInBrowser } = require('./context-menu');
+const { buildChatContextMenu, urlFromSelection, menuLabelUrl, canOpenPageInBrowser, copyTextSafely } = require('./context-menu');
 const { friendlyFetchError } = require('./friendly-error');
 const stories = require('./stories-api');
 const { parseLinkMeta } = require('./link-meta');
@@ -1233,7 +1233,7 @@ function createWindow() {
   // paste and for copying a link address. If the page handles the right-click itself
   // (photo thumbnails do) Electron never emits this event.
   win.webContents.on('context-menu', (_e, params) => {
-    const template = buildChatContextMenu(params, { copyText: t => clipboard.writeText(t), openUrl: openExternalSafe });
+    const template = buildChatContextMenu(params, { copyText: t => copyTextSafely(clipboard, t), openUrl: openExternalSafe });
     if (template.length) Menu.buildFromTemplate(template).popup({ window: win });
   });
 }
@@ -3806,7 +3806,7 @@ function wireLinkContents(wc, hostWin) {
       template.push(
         { label: 'Open Link in New Window', click: () => openLinkWindow(params.linkURL) },
         { label: 'Open Link in Browser', click: () => openExternalSafe(params.linkURL) },
-        { label: 'Copy Link Address', click: () => clipboard.writeText(params.linkURL) },
+        { label: 'Copy Link Address', click: () => copyTextSafely(clipboard, params.linkURL) },
       );
     } else {
       // A selected address that isn't a link: profile bios show URLs as plain text,
@@ -3823,7 +3823,7 @@ function wireLinkContents(wc, hostWin) {
       sep();
       template.push(
         { label: 'Copy Image', click: () => wc.copyImageAt(params.x, params.y) },
-        { label: 'Copy Image Address', click: () => clipboard.writeText(params.srcURL) },
+        { label: 'Copy Image Address', click: () => copyTextSafely(clipboard, params.srcURL) },
         { label: 'Save Image As…', click: () => wc.downloadURL(params.srcURL) },
       );
     }
@@ -3945,7 +3945,7 @@ function openStoriesWindow(opts = {}) {
   wc.on('will-navigate', (e, u) => { e.preventDefault(); openLinkWindow(u); });
   wc.setWindowOpenHandler(({ url: u }) => { openLinkWindow(u); return { action: 'deny' }; });
   wc.on('context-menu', (_e, params) => {
-    const template = buildChatContextMenu(params, { copyText: (t) => clipboard.writeText(t) });
+    const template = buildChatContextMenu(params, { copyText: (t) => copyTextSafely(clipboard, t) });
     if (template.length) Menu.buildFromTemplate(template).popup({ window: storiesWin });
   });
   storiesWin.loadFile('stories.html', { query: {
