@@ -37,6 +37,7 @@
       "link-meta.js",
       "preview-guard.js",
       "away-reply.js",
+      "notify-guard.js",
       "ignore.js",
       "caps.js",
       "context-menu.js",

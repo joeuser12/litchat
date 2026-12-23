@@ -199,6 +199,7 @@ const { friendlyFetchError } = require('./friendly-error');
 const stories = require('./stories-api');
 const { parseLinkMeta } = require('./link-meta');
 const { isPreviewableUrl, resolvesToPublic } = require('./preview-guard');
+const { markupBody, plainTitle, createNotifyLimiter, takeNotification, foldedSummary, summaryNotification } = require('./notify-guard');
 const { initialHistory, addToHistory, modelMessages, llamaChatMessages, replyDelay, MAX_REPLIES: MAX_AWAY_REPLIES,
   cleanReply, createReplyLimits, canTrack, reserveReply, MAX_PEOPLE: MAX_AWAY_PEOPLE, MAX_REPLY_TOKENS, MAX_LOCAL_TOKENS } = require('./away-reply');
 
@@ -456,10 +457,14 @@ async function notifyDMs(messages) {
     if (activePaneJid && paneJidOf(m.from) === activePaneJid) continue;
     const nick = nickOf(m.from);
     const room = pmRoomOf(m.from);
-    sendNotification({
-      title: room ? `DM from ${nick} (${room})` : `DM from ${nick}`,
-      body: (m.body || '').length > 120 ? m.body.slice(0, 120) + '…' : (m.body || ''),
-    });
+    if (takeNotification(dmNotifyLimit, nick, Date.now())) {
+      sendNotification({
+        title: room ? `DM from ${nick} (${room})` : `DM from ${nick}`,
+        body: (m.body || '').length > 120 ? m.body.slice(0, 120) + '…' : (m.body || ''),
+      });
+    } else {
+      scheduleDmSummary();
+    }
     // Only a message that arrived live is answered, not one delivered late
     // (offline storage, delay-stamped) or in the login flood before
     // presenceNotifyReady.
@@ -472,6 +477,19 @@ async function notifyDMs(messages) {
       }
     }
   }
+}
+
+// DM notifications past the rate limit are shown as one summary when the
+// limiter's window ends (see notify-guard.js).
+const dmNotifyLimit = createNotifyLimiter();
+let dmSummaryTimer = null;
+function scheduleDmSummary() {
+  if (dmSummaryTimer) return;
+  dmSummaryTimer = setTimeout(() => {
+    dmSummaryTimer = null;
+    const summary = foldedSummary(dmNotifyLimit, Date.now());
+    if (summary) sendNotification(summaryNotification(summary));
+  }, dmNotifyLimit.windowMs);
 }
 
 // The person an away reply goes to: their nick, the same through any room or
@@ -4458,7 +4476,9 @@ function sendNotification({ title, body }) {
     const env = Object.assign({}, process.env);
     // '--' ends the options: title and body are remote text, and a DM of "--help"
     // or "-w" was parsed as an option (no notification, or one that blocks).
-    execFile('notify-send', ['--app-name=Lit Chat', '--', title, body], { env }, err => {
+    // The body is read as markup by most daemons, so it is escaped (and the
+    // title kept free of markup characters): see notify-guard.js.
+    execFile('notify-send', ['--app-name=Lit Chat', '--', plainTitle(title), markupBody(body)], { env }, err => {
       if (err) {
         // notify-send failed — fall back to Electron
         if (Notification.isSupported()) {
