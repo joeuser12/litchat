@@ -198,7 +198,10 @@ const { buildChatContextMenu, urlFromSelection, menuLabelUrl, canOpenPageInBrows
 const { friendlyFetchError } = require('./friendly-error');
 const stories = require('./stories-api');
 const { parseLinkMeta } = require('./link-meta');
-const { isPreviewableUrl, resolvesToPublic } = require('./preview-guard');
+const { OUTSIDE_PARTITION, linkSessionKind, leavesSession } = require('./link-session');
+const { isPreviewableUrl, isPreviewImageUrl, previewImageUrl } = require('./preview-guard');
+const { fetchGuarded, pinnedRequest, USER_AGENT: PREVIEW_USER_AGENT, HTML_TYPE: PREVIEW_HTML_TYPE, IMAGE_TYPE: PREVIEW_IMAGE_TYPE } = require('./preview-fetch');
+const { loadWrittenTo, saveWrittenTo, autoReplyTracker, recordSent, recordFromHistory, autoloadAllowed, autoloadMode, peerKey } = require('./written-to');
 const { initialHistory, addToHistory, modelMessages, buildLlamaPrompt, replyDelay, MAX_REPLIES: MAX_AWAY_REPLIES } = require('./away-reply');
 
 const USER_CSS        = path.join(PROFILE_DIR, 'user.css');
@@ -272,6 +275,8 @@ let cssKeys = []; // keys returned by insertCSS; needed to remove on theme chang
 let watchList = loadWatchList();           // Set of lowercased nicks to watch
 let ignoreList = loadIgnoreList();         // Map lowercased nick → display name (see ignore.js)
 let peerCaps   = loadCaps();               // Map lowercased nick → { name, version, lastSeen } (see caps.js)
+const writtenTo = loadWrittenTo();         // Set of lowercased nicks sent a private message (see written-to.js)
+const autoReplies = autoReplyTracker();    // away replies on their way out, which don't count as writing to someone
 // Lists saved before v0.9.29 can name people who don't run LitChat: a bounced
 // hello was recorded as theirs (see onMessage in injectCaps), and a listed peer
 // is never greeted again, so a wrong entry stayed wrong. Nothing tells those
@@ -473,6 +478,7 @@ async function notifyDMs(messages) {
 }
 
 function sendAwayReply(toJid, msg) {
+  autoReplies.note(toJid, msg);
   win.webContents.executeJavaScript(`
     (function() {
       try {
@@ -2100,7 +2106,9 @@ function injectDMHistory() {
                d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
       }
 
-      function buildHistory(messages, myNick) {
+      // autoload: whether direct images from other hosts may load by themselves
+      // in this chat (see mayAutoload in injectImageSharing).
+      function buildHistory(messages, myNick, autoload, peer) {
         var items = messages.map(function(m) {
           function nickOf(jid) { var s=jid.indexOf('/'); return s!==-1?jid.slice(s+1):jid.split('@')[0]; }
           var sender = m.direction === 'sent'
@@ -2158,9 +2166,18 @@ function injectDMHistory() {
               // link stays (see populatePaneInner).
               if (photo && (photo.kind === 'image' || photo.kind === 'native')) {
                 var curl = escHtml(photo.url);
-                body += '<a href="' + curl + '" target="_blank" style="display:block;width:fit-content">' +
-                        '<img src="' + curl + '" loading="lazy" decoding="async" data-lit-inline-url="1" ' +
-                        'style="' + IMG_S + '" title="Click to view image"></a>';
+                if (autoload || /^https:\\/\\/picpub\\.art\\//i.test(photo.url)) {
+                  body += inlineImgHtml(curl);
+                } else {
+                  var chost = photo.url;
+                  try { chost = new URL(photo.url).hostname; } catch (e) {}
+                  body += '<span class="lit-deferred" role="button" tabindex="0" data-lit-defer-url="' + curl + '" ' +
+                          'data-lit-defer-peer="' + escHtml(peer) + '" ' +
+                          'title="Not loaded automatically: loading it tells ' + escHtml(chost) + ' your IP address." ' +
+                          'style="display:block;width:fit-content;margin:4px 0;padding:3px 9px;border-radius:5px;' +
+                          'background:rgba(124,92,191,0.16);color:#a99be0;font-size:12px;cursor:pointer;user-select:none">' +
+                          '\\u{1F5BC} Load image from ' + escHtml(chost) + '</span>';
+                }
               }
             }
           }
@@ -2185,6 +2202,25 @@ function injectDMHistory() {
           '</ul>' +
           '</details>' +
           '</li>';
+      }
+
+      function inlineImgHtml(curl) {
+        return '<a href="' + curl + '" target="_blank" style="display:block;width:fit-content">' +
+               '<img src="' + curl + '" loading="lazy" decoding="async" data-lit-inline-url="1" ' +
+               'style="max-width:280px;max-height:280px;object-fit:contain;border-radius:6px;display:block;margin:4px 0;cursor:pointer" ' +
+               'title="Click to view image"></a>';
+      }
+      // Inline direct-image URLs: once the image is showing, hide the raw URL
+      // link in that same message; a dead image degrades back to just the link.
+      function wireInlineImg(img) {
+        var wrap = img.closest('a'), li = img.closest('li'), src = img.getAttribute('src');
+        img.addEventListener('load', function() {
+          li.querySelectorAll('a').forEach(function(a) {
+            if (a === wrap || a.querySelector('img,video')) return;
+            if ((a.getAttribute('href') || '').indexOf(src) === 0) a.style.display = 'none';
+          });
+        }, { once: true });
+        img.addEventListener('error', function() { wrap.remove(); }, { once: true });
       }
 
       async function populatePane(pane) {
@@ -2248,7 +2284,11 @@ function injectDMHistory() {
         });
         if (!messages.length) { pane._litHistoryDone = true; return; }
 
-        var html = buildHistory(messages, myNick);
+        // Asked after dmHistory, which has just noted whether the user wrote in it.
+        var peer = username.trim().toLowerCase();
+        var autoload = window.litChat.mayAutoload
+          ? await window.litChat.mayAutoload(peer).catch(function() { return false; }) : false;
+        var html = buildHistory(messages, myNick, autoload, peer);
         msgPane.insertAdjacentHTML('afterbegin', html);
         pane._litHistoryDone = true;
         // A proxied thumbnail that fails to load (album expired since the last
@@ -2262,17 +2302,20 @@ function injectDMHistory() {
             wrap.replaceWith(ph);
           }, { once: true });
         });
-        // Inline direct-image URLs: once the image is showing, hide the raw URL
-        // link in that same message; a dead image degrades back to just the link.
-        msgPane.querySelectorAll('.lit-dm-history img[data-lit-inline-url]').forEach(function(img) {
-          var wrap = img.closest('a'), li = img.closest('li'), src = img.getAttribute('src');
-          img.addEventListener('load', function() {
-            li.querySelectorAll('a').forEach(function(a) {
-              if (a === wrap || a.querySelector('img,video')) return;
-              if ((a.getAttribute('href') || '').indexOf(src) === 0) a.style.display = 'none';
-            });
-          }, { once: true });
-          img.addEventListener('error', function() { wrap.remove(); }, { once: true });
+        msgPane.querySelectorAll('.lit-dm-history img[data-lit-inline-url]').forEach(wireInlineImg);
+        // Held-back images load on a click, or when the main process allows it
+        // (window._litAutoloadAllowed in injectImageSharing).
+        msgPane.querySelectorAll('.lit-dm-history .lit-deferred[data-lit-defer-url]').forEach(function(ph) {
+          ph._litLoad = function() {
+            if (!ph.isConnected) return;
+            var tmp = document.createElement('div');
+            tmp.innerHTML = inlineImgHtml(escHtml(ph.dataset.litDeferUrl));
+            var a = tmp.firstChild;
+            ph.replaceWith(a);
+            wireInlineImg(a.querySelector('img'));
+          };
+          ph.addEventListener('click', function(e) { e.preventDefault(); e.stopPropagation(); ph._litLoad(); });
+          ph.addEventListener('keydown', function(e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ph._litLoad(); } });
         });
         // Scroll the containing pane to the bottom so live messages are visible
         var scroller = msgPane.closest('.message-pane-wrapper') || msgPane.parentElement;
@@ -3767,6 +3810,9 @@ function openLinkWindow(url) {
   if (protocol !== 'http:' && protocol !== 'https:') { console.warn('[links] not opening', url.slice(0, 100)); return; }
   if (linkWindows.size >= MAX_LINK_WINDOWS) { console.warn('[links] too many link windows open'); return; }
   const title = new URL(url).hostname;
+  // literotica.com keeps the chat's session (already logged in); any other site
+  // gets an in-memory session of its own (see link-session.js).
+  const kind = linkSessionKind(url);
   const w = new BrowserWindow({
     width: 900,
     height: 700,
@@ -3776,13 +3822,27 @@ function openLinkWindow(url) {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      partition: PARTITION, // same session = already logged in
+      ...(kind === 'chat' ? { partition: PARTITION } : { session: outsideLinkSession() }),
     },
   });
   linkWindows.add(w);
   w.on('closed', () => linkWindows.delete(w));
   w.loadURL(url).catch(() => {});   // failed loads and downloads show in the window itself
   wireLinkContents(w.webContents, w);
+  // A page never takes its window to the other kind of site, by a link, a script
+  // or a server redirect: that address opens in a new window with the right
+  // session, and a window that never showed a page of its own (a redirecting
+  // short link, say) closes.
+  let shownPage = false;
+  w.webContents.on('did-navigate', () => { shownPage = true; });
+  const keepSession = (e, navUrl, isMainFrame) => {
+    if (isMainFrame === false || !leavesSession(kind, navUrl)) return;
+    e.preventDefault();
+    openLinkWindow(navUrl);
+    if (!shownPage && !w.isDestroyed()) w.close();
+  };
+  w.webContents.on('will-redirect', (e, navUrl, _inPlace, isMainFrame) => keepSession(e, e.url || navUrl, e.isMainFrame ?? isMainFrame));
+  w.webContents.on('will-navigate', (e, navUrl) => keepSession(e, e.url || navUrl, true));
   w.webContents.on('will-navigate', (_e, navUrl) => {
     // Allow navigation within the child window (browsing around the site)
     // Update the title as the user navigates
@@ -3790,6 +3850,21 @@ function openLinkWindow(url) {
       try { w.setTitle(new URL(w.webContents.getURL()).hostname); } catch { /* ignore */ }
     });
   });
+}
+
+// The session for link windows outside literotica.com, set up on first use. In
+// memory only, with nothing granted beyond what any page may have, and a plain
+// Chrome user agent: Electron's default names the app to every site opened.
+let _outsideLinkSession = null;
+function outsideLinkSession() {
+  if (_outsideLinkSession) return _outsideLinkSession;
+  const sess = session.fromPartition(OUTSIDE_PARTITION);
+  const allowed = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock']);
+  sess.setPermissionRequestHandler((_wc, permission, callback) => callback(allowed.has(permission)));
+  sess.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
+  sess.setUserAgent(PREVIEW_USER_AGENT);
+  _outsideLinkSession = sess;
+  return sess;
 }
 
 // Right-click menu and popup handling for a page browsed like a link window: the link
@@ -4168,6 +4243,9 @@ function fromChatPage(e) {
 ipcMain.handle('logs:dmHistory', async (e, username) => {
   if (!fromChatPage(e)) return [];
   const msgs = messagesWithPeer(username);
+  // The history is read anyway: it also tells whether the user ever wrote to them.
+  if (recordFromHistory(writtenTo, username, msgs, settings.prefs?.awayMessage || "I'm currently away."))
+    noteWrittenTo([peerKey(username)]);
   const now = Date.now() / 1000;
   const photoRe = /\u{1F4F7} View photo: https:\/\/picpub\.art\/v\/([a-f0-9]+)(?:\?[^#\s"'<>]*)?#(\w+(?:\.\w+)*)/u;
   // Copy before annotating: the log store hands out its cached objects.
@@ -4959,6 +5037,7 @@ function createAppMenu() {
         },
         { type: 'separator' },
         // ── Photos ───────────────────────────────────────────────────────────
+        { label: 'Load Links and Images in Private Chats', submenu: buildLinkAutoloadSubmenu() },
         {
           label: 'Photo Link Duration',
           submenu: [
@@ -5522,38 +5601,49 @@ const LINK_CACHE_MAX = 200;
 const PREVIEW_MAX_BYTES = 256 * 1024;   // og:/title tags live in <head>; never slurp a whole page
 
 const PREVIEW_MAX_HOPS = 5;
+const PREVIEW_IMAGE_MAX_BYTES = 1024 * 1024;
+const PREVIEW_IMAGE_CACHE_BYTES = 8 * 1024 * 1024;
+const previewImageCache = new Map();   // image url → data: URL ('' for none), oldest first
+let previewImageCacheBytes = 0;
 
-// One request for a preview, through Chromium's stack like picpubFetch (so the
-// system proxy applies), without following redirects: the caller re-checks each
-// hop, because a public page can redirect to a LAN address. Resolves
-// { redirect: url }, { html: string } (at most maxBytes read), or { html: null }
-// for non-2xx and non-HTML responses, whose bodies are never downloaded.
-// No cookies are sent (useSessionCookies is off by default).
-function previewRequest(url, deadline, maxBytes) {
+// One hop through Chromium's stack, for when a system proxy applies: Node's
+// http (preview-fetch.js) would bypass the proxy and reveal the user's address
+// to the linked site. The proxy resolves the name itself, so here the
+// connection cannot be tied to the address checked locally. Same contract as
+// pinnedRequest in preview-fetch.js. No cookies are sent (useSessionCookies is
+// off by default).
+function proxiedPreviewRequest(url, _addresses, opts) {
   return new Promise((resolve, reject) => {
     const req = net.request({ url, redirect: 'manual' });
-    req.setHeader('User-Agent', 'Mozilla/5.0 (compatible; LitChat/1.0)');
-    req.setHeader('Accept', 'text/html,application/xhtml+xml');
+    req.setHeader('User-Agent', PREVIEW_USER_AGENT);
+    req.setHeader('Accept', opts.accept);
     let settled = false;
-    const timer = setTimeout(() => { req.abort(); finish(reject, new Error('timeout')); }, Math.max(0, deadline - Date.now()));
+    const timer = setTimeout(() => { req.abort(); finish(reject, new Error('timeout')); }, Math.max(0, opts.deadline - Date.now()));
     const finish = (fn, v) => { if (!settled) { settled = true; clearTimeout(timer); fn(v); } };
     // Not calling followRedirect() cancels the redirect.
-    req.on('redirect', (_status, _method, redirectUrl) => { req.abort(); finish(resolve, { redirect: redirectUrl }); });
+    req.on('redirect', (_status, _method, redirectUrl) => {
+      req.abort();
+      let next = null;
+      try { next = new URL(redirectUrl, url).href; } catch {}
+      finish(resolve, next ? { redirect: next } : { body: null });
+    });
     req.on('response', res => {
-      const ctype = String([].concat(res.headers['content-type'] || '')[0]).toLowerCase();
-      if (res.statusCode < 200 || res.statusCode >= 300 || !/^(text\/html|application\/xhtml\+xml)\b/.test(ctype)) {
+      const type = String([].concat(res.headers['content-type'] || '')[0]).toLowerCase();
+      if (res.statusCode < 200 || res.statusCode >= 300 || !opts.okType.test(type)) {
         req.abort();
-        return finish(resolve, { html: null });
+        return finish(resolve, { body: null });
       }
       const chunks = [];
       let total = 0;
-      const done = () => finish(resolve, { html: Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8') });
       res.on('data', c => {
         chunks.push(c);
         total += c.length;
-        if (total >= maxBytes) { req.abort(); done(); }
+        if (total > opts.maxBytes) {
+          req.abort();
+          finish(resolve, opts.truncate ? { body: Buffer.concat(chunks).subarray(0, opts.maxBytes), type } : { body: null });
+        }
       });
-      res.on('end', done);
+      res.on('end', () => finish(resolve, { body: Buffer.concat(chunks), type }));
       res.on('error', e => finish(reject, e));
     });
     req.on('error', e => finish(reject, e));
@@ -5561,38 +5651,105 @@ function previewRequest(url, deadline, maxBytes) {
   });
 }
 
-// The page HTML for a preview, or null. Every hop must pass isPreviewableUrl and
-// resolve only to public addresses (see preview-guard.js).
-async function fetchPreviewHtml(url) {
-  const deadline = Date.now() + 5000;
-  let target = url;
-  for (let hop = 0; hop <= PREVIEW_MAX_HOPS; hop++) {
-    if (!isPreviewableUrl(target) || !(await resolvesToPublic(target))) return null;
-    const r = await previewRequest(target, deadline, PREVIEW_MAX_BYTES);
-    if (!r.redirect) return r.html;
-    target = new URL(r.redirect, target).href;
-  }
-  return null;
+// Every hop must pass the URL checks and resolve only to public addresses (see
+// preview-guard.js), and without a proxy the request connects to exactly the
+// addresses that were checked (see preview-fetch.js).
+async function fetchForPreview(url, opts) {
+  let proxied = false;
+  try { proxied = (await session.defaultSession.resolveProxy(url)).trim() !== 'DIRECT'; } catch {}
+  return fetchGuarded(url, { maxHops: PREVIEW_MAX_HOPS, request: proxied ? proxiedPreviewRequest : pinnedRequest, ...opts });
 }
 
-ipcMain.handle('links:preview', async (_e, url) => {
+// The og:image as a data: URL, fetched here under the same rules as the page,
+// so the chat page never requests it itself: an <img> there would go out with
+// the chat's cookies to whatever address the linked page named (the chat site's
+// own logout URL, a router on the LAN). Only raster types are accepted; the
+// image is decoded by the chat page, never by this process.
+async function previewImageData(raw, pageUrl) {
+  const url = previewImageUrl(raw, pageUrl);
+  if (!url) return null;
+  if (previewImageCache.has(url)) return previewImageCache.get(url) || null;
+  let data = '';
+  try {
+    const r = await fetchForPreview(url, {
+      allowUrl: isPreviewImageUrl, maxBytes: PREVIEW_IMAGE_MAX_BYTES,
+      accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif', okType: PREVIEW_IMAGE_TYPE,
+    });
+    if (r) data = `data:${r.type.split(';')[0].trim()};base64,${r.body.toString('base64')}`;
+  } catch {}
+  previewImageCache.set(url, data);
+  previewImageCacheBytes += data.length;
+  while (previewImageCacheBytes > PREVIEW_IMAGE_CACHE_BYTES && previewImageCache.size > 1) {
+    const [oldest, v] = previewImageCache.entries().next().value;
+    previewImageCache.delete(oldest);
+    previewImageCacheBytes -= v.length;
+  }
+  return data || null;
+}
+
+ipcMain.handle('links:preview', async (e, url) => {
+  if (!fromChatPage(e)) return null;
   if (typeof url !== 'string' || !isPreviewableUrl(url)) return null;
+  // The cache keeps the checked image URL, not the image: the image data has a
+  // byte budget of its own (previewImageCache).
+  const withImage = async r => r && { title: r.title, description: r.description, siteName: r.siteName,
+    image: r.imageUrl ? await previewImageData(r.imageUrl, r.imageUrl) : null };
   const cached = linkPreviewCache.get(url);
-  if (cached && Date.now() - cached.ts < 3_600_000) return cached.result;
+  if (cached && Date.now() - cached.ts < 3_600_000) return withImage(cached.result);
   if (linkPreviewCache.size >= LINK_CACHE_MAX) linkPreviewCache.delete(linkPreviewCache.keys().next().value);
   try {
-    const html = await fetchPreviewHtml(url);
-    if (!html) { linkPreviewCache.set(url, { result: null, ts: Date.now() }); return null; }
-    const { title, description, image, siteName } = parseLinkMeta(html);
+    const page = await fetchForPreview(url, { maxBytes: PREVIEW_MAX_BYTES, accept: 'text/html,application/xhtml+xml', okType: PREVIEW_HTML_TYPE, truncate: true });
+    if (!page) { linkPreviewCache.set(url, { result: null, ts: Date.now() }); return null; }
+    const { title, description, image, siteName } = parseLinkMeta(page.body.toString('utf8'));
     if (!title && !description) { linkPreviewCache.set(url, { result: null, ts: Date.now() }); return null; }
-    const result = { title, description: description ? description.slice(0, 200) : null, image, siteName };
+    // Relative og:image values resolve against where the page actually came from.
+    const result = { title, description: description ? description.slice(0, 200) : null,
+      imageUrl: image ? previewImageUrl(image, page.url) : null, siteName };
     linkPreviewCache.set(url, { result, ts: Date.now() });
-    return result;
+    return withImage(result);
   } catch {
     linkPreviewCache.set(url, { result: null, ts: Date.now() });
     return null;
   }
 });
+
+// Whether third-party links and images in a private chat with `peer` may load
+// by themselves (Menu → Load Links and Images in Private Chats; see written-to.js).
+ipcMain.handle('links:autoload', (e, peer) => {
+  if (!fromChatPage(e) || typeof peer !== 'string') return false;
+  return autoloadAllowed(settings.prefs?.linkAutoload, writtenTo, peer);
+});
+
+// Adds people the user wrote to, saves the set, and lets the page load what it
+// held back from them.
+function noteWrittenTo(added) {
+  if (!added.length) return;
+  try { saveWrittenTo(writtenTo); } catch (e) { console.warn('[links] could not save written-to.json:', e.message); }
+  if (autoloadMode(settings.prefs?.linkAutoload) !== 'known' || !win || win.isDestroyed()) return;
+  win.webContents.executeJavaScript(
+    `if (window._litAutoloadAllowed) window._litAutoloadAllowed(${JSON.stringify(added)});`).catch(() => {});
+}
+
+function buildLinkAutoloadSubmenu() {
+  const current = autoloadMode(settings.prefs?.linkAutoload);
+  return [
+    { mode: 'always', label: 'Always' },
+    { mode: 'known',  label: 'Only from People I Have Written To' },
+    { mode: 'never',  label: 'Never Automatically (Click to Load)' },
+  ].map(({ mode, label }) => ({
+    label,
+    type: 'checkbox',
+    checked: current === mode,
+    click: () => {
+      if (!settings.prefs) settings.prefs = {};
+      settings.prefs.linkAutoload = mode;
+      saveSettings();
+      createAppMenu();
+      if (mode === 'always' && win && !win.isDestroyed())
+        win.webContents.executeJavaScript(`if (window._litAutoloadAllowed) window._litAutoloadAllowed('*');`).catch(() => {});
+    },
+  }));
+}
 
 // ── Photo gallery ─────────────────────────────────────────────────────────────
 
@@ -5767,6 +5924,47 @@ function injectImageSharing() {
         return !(jid.indexOf('/') === -1 && jid.indexOf('@conference.') !== -1);
       }
 
+      // In a private chat a link's preview or a direct image from another host
+      // loads by itself only if the main process says so (Menu → Load Links and
+      // Images in Private Chats; by default only from people the user has written
+      // to). Otherwise a click-to-load placeholder stands in for it: fetching it
+      // would tell the sender's chosen server this user's IP address.
+      function peerOfPane(el) {
+        var pane = el.closest && el.closest('.room-pane[data-roomjid]');
+        var jid = (pane && pane.dataset.roomjid) || '';
+        var slash = jid.indexOf('/');
+        return (slash !== -1 ? jid.slice(slash + 1) : jid.split('@')[0]).trim().toLowerCase();
+      }
+      function mayAutoload(li) {
+        if (!window.litChat || !window.litChat.mayAutoload) return Promise.resolve(false);
+        return window.litChat.mayAutoload(peerOfPane(li)).catch(function() { return false; });
+      }
+      function deferLoad(li, what, url, load) {
+        var host = url;
+        try { host = new URL(url).hostname; } catch (e) {}
+        var ph = document.createElement('span');
+        ph.className = 'lit-deferred';
+        ph.setAttribute('role', 'button');
+        ph.tabIndex = 0;
+        ph.dataset.litDeferPeer = peerOfPane(li);
+        ph.title = 'Not loaded automatically: loading it tells ' + host + ' your IP address.';
+        ph.style.cssText = 'display:block;width:fit-content;margin:4px 0 2px;padding:3px 9px;border-radius:5px;' +
+          'background:rgba(124,92,191,0.16);color:#a99be0;font-size:12px;cursor:pointer;user-select:none';
+        ph.textContent = (what === 'image' ? '\\u{1F5BC} Load image from ' : '\\u{1F517} Load preview from ') + host;
+        ph._litLoad = function() { if (!ph.isConnected) return; ph.remove(); load(); };
+        ph.addEventListener('click', function(e) { e.preventDefault(); e.stopPropagation(); ph._litLoad(); });
+        ph.addEventListener('keydown', function(e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ph._litLoad(); } });
+        li.appendChild(ph);
+      }
+      // Called by the main process when the user writes to someone (peers: their
+      // lowercased nicks) or switches to always loading ('*'). History blocks
+      // (injectDMHistory) put their own _litLoad on their placeholders.
+      window._litAutoloadAllowed = function(peers) {
+        document.querySelectorAll('.lit-deferred').forEach(function(ph) {
+          if ((peers === '*' || peers.indexOf(ph.dataset.litDeferPeer) !== -1) && ph._litLoad) ph._litLoad();
+        });
+      };
+
       function renderPhotoMsg(li) {
         if (li._litPhotoRendered) return;
         // Never enhance app-injected content (restored DM history renders its own media).
@@ -5827,14 +6025,22 @@ function injectImageSharing() {
         if (!photo || (photo.kind !== 'image' && photo.kind !== 'native')) return;
         var iurl = photo.url;
         li._litPhotoRendered = true;
-        var imgThumb = makeThumb(iurl, function() { window.open(iurl); });
-        imgThumb.addEventListener('load', function() {
-          var ul = li.closest('ul');
-          var s = ul && (ul.closest('.message-pane-wrapper') || ul.parentElement);
-          if (s) s.scrollTop = s.scrollHeight;
-          hideImgUrl(li, iurl);
-        }, { once: true });
-        li.appendChild(imgThumb);
+        function showImage() {
+          var imgThumb = makeThumb(iurl, function() { window.open(iurl); });
+          imgThumb.addEventListener('load', function() {
+            var ul = li.closest('ul');
+            var s = ul && (ul.closest('.message-pane-wrapper') || ul.parentElement);
+            if (s) s.scrollTop = s.scrollHeight;
+            hideImgUrl(li, iurl);
+          }, { once: true });
+          li.appendChild(imgThumb);
+        }
+        // The app's own image host learns nothing from this that it didn't already.
+        if (/^https:\\/\\/picpub\\.art\\//i.test(iurl)) { showImage(); return; }
+        mayAutoload(li).then(function(ok) {
+          if (!li.isConnected) return;
+          if (ok) showImage(); else deferLoad(li, 'image', iurl, showImage);
+        });
       }
 
       // A "message" is a direct <li> child of the observed pane that the app
@@ -5882,6 +6088,12 @@ function injectImageSharing() {
         var url = m[1].replace(/[.,;:!?)]+$/, ''); // strip trailing punctuation
         if (/picpub\\.art/.test(url) || _previewSkipRe.test(url)) return;
         if (!window.litChat || !window.litChat.getLinkPreview) return;
+        mayAutoload(li).then(function(ok) {
+          if (!li.isConnected) return;
+          if (ok) loadLinkPreview(li, url); else deferLoad(li, 'link', url, function() { loadLinkPreview(li, url); });
+        });
+      }
+      function loadLinkPreview(li, url) {
         window.litChat.getLinkPreview(url).then(function(p) {
           if (!p || !li.isConnected) return;
           var card = document.createElement('div');
@@ -5911,7 +6123,9 @@ function injectImageSharing() {
             txt.appendChild(desc);
           }
           card.appendChild(txt);
-          if (p.image) {
+          // The main process fetched and checked the image (links:preview): only
+          // the data: URL it hands back is shown, never a URL from the page.
+          if (p.image && /^data:image\\/(?:png|jpeg|gif|webp|avif);base64,/.test(p.image)) {
             var thumb = document.createElement('img');
             thumb.src = p.image;
             thumb.style.cssText = 'width:64px;height:64px;object-fit:cover;border-radius:4px;flex-shrink:0';
@@ -6496,6 +6710,7 @@ function attachBOSHLogger() {
       if (sent) {
         const sentMsgs = extractMessages(sent.postData, 'sent', sent.ts);
         writeMessages(sentMsgs);
+        noteWrittenTo(recordSent(writtenTo, sentMsgs, m => autoReplies.take(m.to, m.body)));
         // Detect our own Literotica username from the local-part of our JID
         if (!myLitUsername) {
           for (const m of sentMsgs) {

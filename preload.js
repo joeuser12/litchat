@@ -27,6 +27,8 @@ if (location.hostname === 'chat.literotica.com') contextBridge.exposeInMainWorld
                       ipcRenderer.invoke('thumbs:save', hash, dataUrl),
   getLinkPreview:   (url) =>
                       ipcRenderer.invoke('links:preview', url),
+  // Whether a private chat partner's links and images may load without a click
+  mayAutoload:      (peer) => ipcRenderer.invoke('links:autoload', peer),
   dmPhotos:         (username) =>
                       ipcRenderer.invoke('logs:dmPhotos', username),
   // LitChat-owned ignore list (nick-keyed, applies in every room and in private chats)
