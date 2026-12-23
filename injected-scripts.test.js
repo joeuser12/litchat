@@ -33,6 +33,9 @@ for (const name of injectors) {
     const settings = { prefs: {}, theme: 'dark' };
     const isLightTheme = () => false;
     const { parsePhotoBody } = require('./media-parse');
+    const { capsHandshakeStep } = require('./caps-handshake');
+    const { logSenderNick } = require('./ignore-page');
+    const ignoreList = new Map([['o\'brien', "O'Brien"], ['back\\slash', 'back\\slash']]);
     const console = { log() {}, warn() {}, error() {} };
     eval(functionSource(name) + `; ${name}();`);
     expect(scripts.length).toBeGreaterThan(0);

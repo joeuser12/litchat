@@ -39,6 +39,8 @@
       "away-reply.js",
       "ignore.js",
       "caps.js",
+      "caps-handshake.js",
+      "ignore-page.js",
       "context-menu.js",
       "friendly-error.js",
       "notes.js",
