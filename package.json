@@ -22,6 +22,14 @@
   "build": {
     "appId": "com.literotica.chat",
     "productName": "Lit Chat",
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false,
+      "resetAdHocDarwinSignature": true
+    },
     "publish": {
       "provider": "github",
       "owner": "joeuser12",
