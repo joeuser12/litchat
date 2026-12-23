@@ -41,6 +41,8 @@
       "caps.js",
       "context-menu.js",
       "friendly-error.js",
+      "strip-metadata.js",
+      "upload-limits.js",
       "notes.js",
       "watch.js",
       "log-viewer.html",

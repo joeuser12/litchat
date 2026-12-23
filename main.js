@@ -5295,7 +5295,8 @@ function buildUploadBody(chunks, filename, mimeType) {
     chunks[i] = null;
   }
   tail.copy(body, off);
-  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+  // file: the file's bytes inside the body, cleaned there in place (stripMetadata)
+  return { body, file: body.subarray(head.length, off), contentType: `multipart/form-data; boundary=${boundary}` };
 }
 
 async function uploadToAlbum(album, upload) {
@@ -5323,48 +5324,38 @@ async function uploadToAlbum(album, upload) {
 // We deliberately never read from file.path: drags materialised into temp files
 // (screenshot tools, browsers) can leave a stale/reused path whose on-disk content
 // is the *previous* drag, which then dedupes server-side to an older album image.
-const pendingUploads = new Map();   // uploadId → { chunks: Buffer[], bytes, startedAt }
-const UPLOAD_STALE_MS = 15 * 60 * 1000;
-// Everything received is held in memory until the upload is sent, so cap it:
-// a multi-GB drop swapped machines with 4 GB of RAM, and page script could keep
-// sending chunks. The page checks this too, before sending anything.
-const MAX_UPLOAD_BYTES = 300 * 1024 * 1024;
-function sweepStaleUploads() {
-  const cutoff = Date.now() - UPLOAD_STALE_MS;
-  for (const [id, u] of pendingUploads) if (u.startedAt < cutoff) pendingUploads.delete(id);
-}
-// Also on a timer: without it, leftovers were only dropped when the next upload started.
-setInterval(sweepStaleUploads, 5 * 60 * 1000);
+// Limits on chunk size and type, uploads open at once and bytes held: upload-limits.js.
+const { createUploadStore, thumbFromDataUrl, MAX_UPLOAD_BYTES } = require('./upload-limits');
+const { stripMetadata } = require('./strip-metadata');
+const pendingUploads = createUploadStore();
+// Drops uploads abandoned mid-transfer (page reloaded or crashed).
+setInterval(() => pendingUploads.sweep(), 60 * 1000);
+const uploadSenders = new WeakSet();   // pages whose leftovers are dropped when they close
 
 ipcMain.handle('picpub:uploadChunk', (e, uploadId, chunk) => {
   if (!fromChatPage(e)) return false;
-  if (typeof uploadId !== 'string' || !uploadId || !chunk) return false;
-  let u = pendingUploads.get(uploadId);
-  if (!u) {
-    sweepStaleUploads();   // drop leftovers from renderers that died mid-transfer
-    u = { chunks: [], bytes: 0, startedAt: Date.now() };
-    pendingUploads.set(uploadId, u);
+  const wc = e.sender;
+  if (!uploadSenders.has(wc)) {
+    uploadSenders.add(wc);
+    const id = wc.id;
+    wc.once('destroyed', () => pendingUploads.dropSender(id));
   }
-  // Wrap the deserialised bytes in place — Buffer.from(typedArray) would copy them
-  const buf = ArrayBuffer.isView(chunk)
-    ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-    : Buffer.from(chunk);
-  if (u.bytes + buf.length > MAX_UPLOAD_BYTES) { pendingUploads.delete(uploadId); return false; }
-  u.chunks.push(buf);
-  u.bytes += buf.length;
-  return true;
+  return pendingUploads.addChunk(wc.id, uploadId, chunk);
 });
 
-ipcMain.handle('picpub:uploadAbort', (_e, uploadId) => { pendingUploads.delete(uploadId); });
+ipcMain.handle('picpub:uploadAbort', (e, uploadId) => { pendingUploads.abort(e.sender.id, uploadId); });
 
 ipcMain.handle('picpub:upload', async (e, partnerUsername, fileName, mimeType, uploadId) => {
   if (!fromChatPage(e)) return { ok: false, error: 'not allowed from this page' };
-  const pending = pendingUploads.get(uploadId);
-  pendingUploads.delete(uploadId);
+  const pending = pendingUploads.take(e.sender.id, uploadId);
   try {
     if (!pending || !pending.bytes) throw new Error('Dropped file is empty');
     const filename = path.basename(String(fileName || 'image'));
-    const upload = buildUploadBody(pending.chunks, filename, mimeType);
+    let upload = buildUploadBody(pending.chunks, filename, mimeType);
+    // Location, camera and capture time come out before anything is sent; a file
+    // that cannot be cleaned throws and is not sent. Video is cleaned in place.
+    const cleaned = stripMetadata(upload.file, { inPlace: true });
+    if (cleaned !== upload.file) upload = buildUploadBody([cleaned], filename, mimeType);
     let album = await getOrCreateDMAlbum(partnerUsername);
     let res = await uploadToAlbum(album, upload);
     // Album was deleted server-side while our cache still considered it valid — retry once
@@ -5460,15 +5451,16 @@ const TOKEN_RE = /^[a-f0-9]+$/;      // picpub album token
 // The page captures a thumbnail every time a photo renders (history, reconnect
 // replays), so most calls find it saved already: then only the modification
 // time is bumped, which is what the one-year thumbnail pruning goes by.
-ipcMain.handle('thumbs:save', async (_e, hash, dataUrl) => {
+ipcMain.handle('thumbs:save', async (e, hash, dataUrl) => {
   try {
-    if (typeof hash !== 'string' || !HASH_RE.test(hash) || typeof dataUrl !== 'string') return;
+    if (!fromChatPage(e) || typeof hash !== 'string' || !HASH_RE.test(hash)) return;
+    const bytes = thumbFromDataUrl(dataUrl);   // size and type limits: upload-limits.js
+    if (!bytes) return;
     const file = path.join(THUMBS_DIR, hash + '.jpg');
     const now = new Date();
     if (await fs.promises.utimes(file, now, now).then(() => true, () => false)) return;
     await fs.promises.mkdir(THUMBS_DIR, { recursive: true });
-    const b64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
-    await fs.promises.writeFile(file, Buffer.from(b64, 'base64'));
+    await fs.promises.writeFile(file, bytes);
   } catch (e) { console.warn('[thumbs:save]', e.message); }
 });
 
