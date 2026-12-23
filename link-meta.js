@@ -39,8 +39,16 @@ function decodeEntities(text) {
   });
 }
 
+// Lower-cases A-Z only, so every offset found in the copy is the same offset in
+// the original. String.prototype.toLowerCase can change the length ("\u0130"
+// becomes "i\u0307"), and positions found in such a copy pointed into the wrong
+// part of the page: eight of those before <title> turned the title into "e>".
+function asciiLower(s) {
+  return s.replace(/[A-Z]+/g, m => m.toLowerCase());
+}
+
 function parseLinkMeta(html) {
-  const lower = html.toLowerCase();
+  const lower = asciiLower(html);
 
   // First non-empty content per property/name, e.g. 'og:title', 'description'.
   const meta = new Map();
