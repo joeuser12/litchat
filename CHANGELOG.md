@@ -6,6 +6,14 @@ so keep the heading format `## [x.y.z] - YYYY-MM-DD`.
 
 Versions before 0.9.0 are not listed here; see the [tags](https://github.com/joeuser12/litchat/tags).
 
+## [0.9.39] - 2026-12-23
+
+### Fixed
+- **View Logs, Manage Rooms, Stories and New Profile open again.** In the 0.9.38 downloads these
+  windows came up empty, because one of the hardening settings new in that release also stopped
+  the app from reading its own pages. Chat itself was not affected. That one setting is back to
+  what it was in 0.9.36; the rest of the hardening in 0.9.38 stays.
+
 ## [0.9.38] - 2026-12-23
 
 ### Security
