@@ -2,7 +2,9 @@
 // One HTTPS server on 127.0.0.1 answers for three roles, told apart by Host:
 //   chat.literotica.com   the "chat page": makes a BOSH-style XHR POST, then a
 //                         request that is redirected to another host, then shows
-//                         an image from that host, as a link in a message would
+//                         an image from that host, as a link in a message would,
+//                         and last asks the app for its own windows (logs,
+//                         rooms, stories), as the toolbar buttons do
 //   literotica.com        the "BOSH endpoint": answers the POST with a real stanza
 //   evil.test             somebody else's server: it answers the redirected
 //                         request with a forged private message, and its "image"
@@ -38,6 +40,7 @@ const PAGE = `<!doctype html><title>stand-in chat</title><body>stand-in chat pag
       var i = document.createElement('img');
       i.src = 'https://evil.test/pic.jpg';
       document.body.appendChild(i);
+      if (window.litChat) { window.litChat.openLogs(); window.litChat.openRooms(); window.litChat.openStories(); }
     };
     r.send('<body xmlns="http://jabber.org/protocol/httpbind"/>');
   };
