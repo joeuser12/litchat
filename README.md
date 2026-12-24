@@ -183,3 +183,19 @@ npm run build:linux
 npm run build:win
 npm run build:mac
 ```
+
+## Checks
+
+```
+bun test             # unit tests
+tools/e2e/run.sh     # starts the app against a stand-in chat site on this machine
+```
+
+`tools/e2e/run.sh` (Linux; needs `xvfb-run` and `openssl`) checks that the app starts, that its message logger records the chat's own traffic and nothing an outside server sends, and that the log viewer, the room list and the stories window show their pages. It never contacts Literotica and never opens your profiles: every host name is pointed at the stand-in site or made unresolvable, and the app gets a throwaway profile folder.
+
+Give it the path of a packaged build or an AppImage to check that instead of the source tree. Do this before a release: a packaged build can fail where the source tree works.
+
+```
+npx electron-builder --linux dir --publish never
+tools/e2e/run.sh dist/linux-unpacked/lit-chat
+```

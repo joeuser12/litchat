@@ -176,15 +176,15 @@ test('an install that throws is reported, undone and retried', () => {
 test('DM history entries follow the ignore list, and the history block is told to recount', () => {
   const page = makePage();
   page.loadCandy();
-  const fromBob = fakeLi('bob'), fromAmy = fakeLi('amy');
-  page.historyItems.push(fromBob, fromAmy);
+  const fromBob = fakeLi('bob'), fromDana = fakeLi('dana');
+  page.historyItems.push(fromBob, fromDana);
   runIn(page.scope, scriptOf('injectIgnore', ['Bob']));
   expect(fromBob.hidden()).toBe(true);
-  expect(fromAmy.hidden()).toBe(false);
+  expect(fromDana.hidden()).toBe(false);
   expect(page.events).toContain('lit-ignore-changed');
-  runIn(page.scope, scriptOf('pushIgnoreListToPage', ['Amy']));
+  runIn(page.scope, scriptOf('pushIgnoreListToPage', ['Dana']));
   expect(fromBob.hidden()).toBe(false);
-  expect(fromAmy.hidden()).toBe(true);
+  expect(fromDana.hidden()).toBe(true);
 });
 
 // ── Handshake ────────────────────────────────────────────────────────────────

@@ -10,23 +10,23 @@ function tmpFile() {
 }
 
 test('normNick lowercases and trims', () => {
-  expect(normNick('  AmyTraining ')).toBe('amytraining');
+  expect(normNick('  OneTestnick ')).toBe('onetestnick');
   expect(normNick(null)).toBe('');
 });
 
 test('recordCap stores display name but keys on the lowercased nick', () => {
   const m = new Map();
-  expect(recordCap(m, ' AmyTraining ', '1')).toBe(true);
-  expect(hasCap(m, 'amytraining')).toBe(true);
-  expect(hasCap(m, 'AMYTRAINING')).toBe(true);
-  expect(m.get('amytraining').name).toBe('AmyTraining');
+  expect(recordCap(m, ' OneTestnick ', '1')).toBe(true);
+  expect(hasCap(m, 'onetestnick')).toBe(true);
+  expect(hasCap(m, 'ONETESTNICK')).toBe(true);
+  expect(m.get('onetestnick').name).toBe('OneTestnick');
 });
 
 test('recordCap reports a change only when the version differs', () => {
   const m = new Map();
-  expect(recordCap(m, 'anaxbr', '1')).toBe(true);   // new peer
-  expect(recordCap(m, 'anaxbr', '1')).toBe(false);  // repeat handshake, no disk write
-  expect(recordCap(m, 'anaxbr', '2')).toBe(true);   // peer upgraded
+  expect(recordCap(m, 'second', '1')).toBe(true);   // new peer
+  expect(recordCap(m, 'second', '1')).toBe(false);  // repeat handshake, no disk write
+  expect(recordCap(m, 'second', '2')).toBe(true);   // peer upgraded
 });
 
 test('recordCap ignores an empty nick', () => {
@@ -38,15 +38,15 @@ test('recordCap ignores an empty nick', () => {
 test('caps survive a save/load round trip', () => {
   const f = tmpFile();
   const m = new Map();
-  recordCap(m, 'AmyTraining', '1');
-  recordCap(m, 'anaxbr', '1');
+  recordCap(m, 'OneTestnick', '1');
+  recordCap(m, 'second', '1');
   saveCaps(m, f);
 
   const back = loadCaps(f);
   expect(back.size).toBe(2);
-  expect(back.get('amytraining').name).toBe('AmyTraining');
-  expect(back.get('anaxbr').version).toBe('1');
-  expect(typeof back.get('anaxbr').lastSeen).toBe('string');
+  expect(back.get('onetestnick').name).toBe('OneTestnick');
+  expect(back.get('second').version).toBe('1');
+  expect(typeof back.get('second').lastSeen).toBe('string');
 });
 
 test('a missing or corrupt file loads as an empty list rather than throwing', () => {
@@ -58,7 +58,7 @@ test('a missing or corrupt file loads as an empty list rather than throwing', ()
 
 test('forgetCap removes a peer regardless of case', () => {
   const m = new Map();
-  recordCap(m, 'AmyTraining', '1');
-  expect(forgetCap(m, 'AMYTRAINING')).toBe(true);
-  expect(hasCap(m, 'amytraining')).toBe(false);
+  recordCap(m, 'OneTestnick', '1');
+  expect(forgetCap(m, 'ONETESTNICK')).toBe(true);
+  expect(hasCap(m, 'onetestnick')).toBe(false);
 });
